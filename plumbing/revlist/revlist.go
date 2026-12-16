@@ -3,6 +3,7 @@
 package revlist
 
 import (
+	"github.com/go-git/go-git/v6/internal/revwalk"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/storer"
 )
@@ -35,7 +36,7 @@ func Objects(
 	if walker, ok := s.(objectWalker); ok {
 		return walker.RevListObjects(wants, haves)
 	}
-	return walkObjects(s, wants, haves, nil)
+	return revwalk.Objects(s, wants, haves, nil, revwalk.Filter{})
 }
 
 // ShallowObjectWalker is implemented by storers that walk objects for
@@ -84,29 +85,7 @@ func ObjectsWithShallows(
 	if walker, ok := s.(ShallowObjectWalker); ok {
 		return walker.RevListObjectsWithShallows(wants, haves, shallows)
 	}
-	return walkObjects(s, wants, haves, shallows)
-}
-
-// walkObjects is the built-in walk of Objects, with shallows treated as
-// shallow commits on top of s's own.
-func walkObjects(s storer.EncodedObjectStorer, wants, haves, shallows []plumbing.Hash) ([]plumbing.Hash, error) {
-	w, err := newObjectWalk(s)
-	if err != nil {
-		return nil, err
-	}
-	for _, h := range shallows {
-		w.shallows[h] = struct{}{}
-	}
-	if err := w.seedHaves(haves); err != nil {
-		return nil, err
-	}
-	if err := w.seedWants(wants); err != nil {
-		return nil, err
-	}
-	if err := w.walk(); err != nil {
-		return nil, err
-	}
-	return w.result, nil
+	return revwalk.Objects(s, wants, haves, shallows, revwalk.Filter{})
 }
 
 // ObjectsWithRef returns a map from each reachable object hash to the
