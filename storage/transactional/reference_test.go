@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/storer"
+	"github.com/go-git/go-git/v6/storage"
 	"github.com/go-git/go-git/v6/storage/memory"
 )
 
@@ -77,6 +78,48 @@ func (s *ReferenceSuite) TestRemoveReferenceBase() {
 	s.NoError(err)
 
 	_, err = rs.Reference("refs/a")
+	s.ErrorIs(err, plumbing.ErrReferenceNotFound)
+}
+
+func (s *ReferenceSuite) TestCheckAndRemoveReferenceInBase() {
+	base := memory.NewStorage()
+	rs := NewReferenceStorage(base, memory.NewStorage())
+	ref := plumbing.NewReferenceFromStrings("refs/heads/x", "bc9968d75e48de59f0870ffb71f5e160bbbdcf52")
+	next := plumbing.NewReferenceFromStrings("refs/heads/x", "482e0eada5de4039e6f216b45b3c9b683b83bfa1")
+	s.Require().NoError(base.SetReference(ref))
+	s.ErrorIs(rs.CheckAndRemoveReference(next), storage.ErrReferenceHasChanged)
+	s.Require().NoError(rs.CheckAndRemoveReference(ref))
+	s.ErrorIs(rs.CheckAndRemoveReference(ref), plumbing.ErrReferenceNotFound)
+	s.Require().NoError(base.SetReference(next))
+	s.ErrorIs(rs.Commit(), storage.ErrReferenceHasChanged)
+	got, err := base.Reference(ref.Name())
+	s.Require().NoError(err)
+	s.Equal(next, got)
+}
+
+func (s *ReferenceSuite) TestCheckAndRemoveRetargetedSymref() {
+	base := memory.NewStorage()
+	rs := NewReferenceStorage(base, memory.NewStorage())
+	alias := plumbing.NewSymbolicReference(plumbing.HEAD, plumbing.Master)
+	other := plumbing.NewSymbolicReference(plumbing.HEAD, "refs/heads/other")
+	s.Require().NoError(base.SetReference(alias))
+	s.ErrorIs(rs.CheckAndRemoveReference(other), storage.ErrReferenceHasChanged)
+	s.Require().NoError(rs.CheckAndRemoveReference(alias))
+	s.Require().NoError(base.SetReference(other))
+	s.ErrorIs(rs.Commit(), storage.ErrReferenceHasChanged)
+}
+
+func (s *ReferenceSuite) TestCheckAndRemoveShadowedReference() {
+	base := memory.NewStorage()
+	rs := NewReferenceStorage(base, memory.NewStorage())
+	ref := plumbing.NewReferenceFromStrings("refs/heads/x", "bc9968d75e48de59f0870ffb71f5e160bbbdcf52")
+	next := plumbing.NewReferenceFromStrings("refs/heads/x", "482e0eada5de4039e6f216b45b3c9b683b83bfa1")
+	s.Require().NoError(base.SetReference(ref))
+	s.Require().NoError(rs.SetReference(next))
+	s.ErrorIs(rs.CheckAndRemoveReference(ref), storage.ErrReferenceHasChanged)
+	s.Require().NoError(rs.CheckAndRemoveReference(next))
+	s.Require().NoError(rs.Commit())
+	_, err := base.Reference(ref.Name())
 	s.ErrorIs(err, plumbing.ErrReferenceNotFound)
 }
 

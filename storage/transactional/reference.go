@@ -11,10 +11,8 @@ type ReferenceStorage struct {
 	storer.ReferenceStorer
 	temporal storer.ReferenceStorer
 
-	// deleted, remaining references at this maps are going to be deleted when
-	// commit is requested, the entries are added when RemoveReference is called
-	// and deleted if SetReference is called.
-	deleted map[plumbing.ReferenceName]struct{}
+	// deleted holds the expected base reference, or nil for unconditional removal.
+	deleted map[plumbing.ReferenceName]*plumbing.Reference
 }
 
 // NewReferenceStorage returns a new ReferenceStorer based on a base storer and
@@ -24,7 +22,7 @@ func NewReferenceStorage(base, temporal storer.ReferenceStorer) *ReferenceStorag
 		ReferenceStorer: base,
 		temporal:        temporal,
 
-		deleted: make(map[plumbing.ReferenceName]struct{}),
+		deleted: make(map[plumbing.ReferenceName]*plumbing.Reference),
 	}
 }
 
@@ -137,15 +135,56 @@ func (r ReferenceStorage) PackRefs() error {
 
 // RemoveReference honors the storer.ReferenceStorer interface.
 func (r ReferenceStorage) RemoveReference(n plumbing.ReferenceName) error {
-	r.deleted[n] = struct{}{}
+	r.deleted[n] = nil
 	return r.temporal.RemoveReference(n)
+}
+
+// CheckAndRemoveReference checks the visible reference and guards the base
+// reference against changes between staging the deletion and committing it.
+// Storers without conditional removal need external writer serialization.
+func (r ReferenceStorage) CheckAndRemoveReference(old *plumbing.Reference) error {
+	if old == nil {
+		return plumbing.ErrReferenceNotFound
+	}
+	name := old.Name()
+	if _, deleted := r.deleted[name]; deleted {
+		return plumbing.ErrReferenceNotFound
+	}
+
+	base, err := r.ReferenceStorer.Reference(name)
+	if err != nil && err != plumbing.ErrReferenceNotFound {
+		return err
+	}
+	switch err := storage.CheckAndRemoveReference(r.temporal, old); err {
+	case nil:
+		if base == nil {
+			return nil
+		}
+	case plumbing.ErrReferenceNotFound:
+		if base == nil {
+			return err
+		}
+		if *base != *old {
+			return storage.ErrReferenceHasChanged
+		}
+	default:
+		return err
+	}
+	r.deleted[name] = base
+	return nil
 }
 
 // Commit it copies the reference information of the temporal storage into the
 // base storage.
 func (r ReferenceStorage) Commit() error {
-	for name := range r.deleted {
-		if err := r.ReferenceStorer.RemoveReference(name); err != nil {
+	for name, old := range r.deleted {
+		var err error
+		if old != nil {
+			err = storage.CheckAndRemoveReference(r.ReferenceStorer, old)
+		} else {
+			err = r.ReferenceStorer.RemoveReference(name)
+		}
+		if err != nil {
 			return err
 		}
 	}
