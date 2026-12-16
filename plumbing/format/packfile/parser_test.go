@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"reflect"
+	"slices"
 	"testing"
 	"testing/iotest"
 
@@ -678,6 +679,44 @@ func blobHash(content []byte) plumbing.Hash {
 	return hasher.Sum()
 }
 
+type deltaReadStorage struct {
+	*memory.Storage
+	lowMemory bool
+	reads     []plumbing.Hash
+}
+
+func (s *deltaReadStorage) LowMemoryMode() bool { return s.lowMemory }
+
+func (s *deltaReadStorage) EncodedObject(typ plumbing.ObjectType, h plumbing.Hash) (plumbing.EncodedObject, error) {
+	s.reads = append(s.reads, h)
+	return s.Storage.EncodedObject(typ, h)
+}
+
+func TestParserDeltaCache(t *testing.T) {
+	t.Parallel()
+
+	pack, midHash, leafHash := buildRefOnOfsDeltaChainPack(t)
+	for _, tc := range []struct {
+		name      string
+		lowMemory bool
+		wantRead  bool
+	}{
+		{name: "high memory"},
+		{name: "low memory", lowMemory: true, wantRead: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			s := &deltaReadStorage{Storage: memory.NewStorage(), lowMemory: tc.lowMemory}
+			_, err := packfile.NewParser(bytes.NewReader(pack), packfile.WithStorage(s)).Parse()
+			require.NoError(t, err)
+			require.NoError(t, s.HasEncodedObject(midHash))
+			require.NoError(t, s.HasEncodedObject(leafHash))
+			assert.Equal(t, tc.wantRead, slices.Contains(s.reads, midHash), "read resolved delta from storage")
+		})
+	}
+}
+
 // TestParserResolvesRefDeltaOfOfsDelta covers a pack containing a chain
 // where a REF_DELTA's base is itself an OFS_DELTA. This shape is legal per
 // the packfile spec and canonical Git's threaded_second_pass
@@ -690,12 +729,8 @@ func blobHash(content []byte) plumbing.Hash {
 // thin-pack external reference, and then fail to materialise the leaf
 // object.
 //
-// The probe runs under every storage mode the parser supports, because
-// the storage-backed paths (parentReader at parser.go:333 and the
-// LowMemoryMode branch in ensureContent) reload a resolved delta's
-// contents through parent.Hash, and the new depth-first walk depends on
-// that hash being set on the just-resolved OFS-delta before any REF-delta
-// children look it up.
+// In low-memory mode the parser also needs the resolved OFS-delta's
+// hash to reload its contents from storage for the REF-delta.
 func TestParserResolvesRefDeltaOfOfsDelta(t *testing.T) {
 	t.Parallel()
 

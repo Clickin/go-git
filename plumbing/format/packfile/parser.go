@@ -140,7 +140,8 @@ func (p *Parser) storeOrCache(oh *ObjectHeader) error {
 
 		defer func() { _ = w.Close() }()
 
-		_, err = ioutil.CopyBufferPool(w, oh.content)
+		// Writing the buffer itself would drain the cached delta base.
+		_, err = bytes.NewReader(oh.content.Bytes()).WriteTo(w)
 		if err != nil {
 			return err
 		}
