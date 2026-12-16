@@ -469,6 +469,21 @@ func (r ReferenceStorage) RemoveReference(n plumbing.ReferenceName) error {
 	return nil
 }
 
+// CheckAndRemoveReference removes the reference if its stored value still matches.
+func (r ReferenceStorage) CheckAndRemoveReference(old *plumbing.Reference) error {
+	if old == nil {
+		return plumbing.ErrReferenceNotFound
+	}
+	ref, err := r.Reference(old.Name())
+	if err != nil {
+		return err
+	}
+	if *ref != *old {
+		return storage.ErrReferenceHasChanged
+	}
+	return r.RemoveReference(old.Name())
+}
+
 // ShallowStorage implements storer.ShallowStorer for in-memory storage.
 type ShallowStorage []plumbing.Hash
 
