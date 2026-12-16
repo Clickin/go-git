@@ -487,9 +487,6 @@ func (w *objectWalk) collectTree(t *object.Tree, given bool, depth uint64) error
 	if !given {
 		depth++
 	}
-	if w.filter.skipsTrees() {
-		return nil
-	}
 	if w.filter.TreeDepth > 0 && depth >= w.filter.TreeDepth {
 		// In a combine, a blob or type subfilter marks even the entries
 		// skipped by the depth subfilter as seen (Git's process_subfilter).
@@ -513,6 +510,12 @@ func (w *objectWalk) collectTree(t *object.Tree, given bool, depth uint64) error
 			}
 		}
 		if typ == plumbing.TreeObject {
+			// Git marks entries of a given tree NOT_USER_GIVEN even
+			// when the filter skips their contents (list-objects.c).
+			if w.filter.skipsTrees() {
+				w.seen[e.Hash] = typ
+				continue
+			}
 			sub, err := object.GetTree(w.s, e.Hash)
 			if err != nil {
 				return fmt.Errorf("getting subtree %s: %w", e.Hash, err)

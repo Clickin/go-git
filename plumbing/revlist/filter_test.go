@@ -19,8 +19,9 @@ func (s *RevListSuite) TestFilteredObjectsMatchesGit() {
 	t := s.T()
 
 	big := strings.Repeat("x", 3000)
+	deepBlob := testMakeBlob(t, sto, "deep\n")
 	deep := testMakeTree(t, sto, []object.TreeEntry{
-		{Name: "f", Mode: filemode.Regular, Hash: testMakeBlob(t, sto, "deep\n")},
+		{Name: "f", Mode: filemode.Regular, Hash: deepBlob},
 	})
 	dir := testMakeTree(t, sto, []object.TreeEntry{{Name: "e", Mode: filemode.Dir, Hash: deep}})
 	bigBlob := testMakeBlob(t, sto, big)
@@ -70,6 +71,7 @@ func (s *RevListSuite) TestFilteredObjectsMatchesGit() {
 		{"clone", []plumbing.Hash{third}, nil},
 		{"fetch", []plumbing.Hash{third}, []plumbing.Hash{first}},
 		{"given objects", []plumbing.Hash{bigBlob, dir, first}, nil},
+		{"tree before children", []plumbing.Hash{dir, deep, deepBlob}, nil},
 		{"tag", []plumbing.Hash{tag}, nil},
 	}
 
