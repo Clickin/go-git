@@ -1376,6 +1376,31 @@ func TestReceivePackUpdatePreservesConcurrentReferenceChange(t *testing.T) {
 	}
 }
 
+func (s *receiveConcurrentReferenceStorage) CheckAndRemoveReference(old *plumbing.Reference) error {
+	if err := s.change(); err != nil {
+		return err
+	}
+	return storage.CheckAndRemoveReference(s.Storer, old)
+}
+
+func TestReceivePackDeletePreservesConcurrentReferenceChange(t *testing.T) {
+	t.Parallel()
+	base := memory.NewStorage()
+	old := storeReceiveObject(t, base, "old")
+	next := plumbing.NewHashReference("refs/tags/main", storeReceiveObject(t, base, "next"))
+	require.NoError(t, base.SetReference(plumbing.NewHashReference(next.Name(), old)))
+
+	st := &receiveConcurrentReferenceStorage{Storer: base, change: func() error {
+		return base.SetReference(next)
+	}}
+	out, err := receiveExpectedOld(t, st, &packp.Command{Name: next.Name(), Old: old})
+	assert.ErrorIs(t, err, storage.ErrReferenceHasChanged)
+	assert.Contains(t, out, "ng refs/tags/main ")
+	got, err := base.Reference(next.Name())
+	require.NoError(t, err)
+	assert.Equal(t, next, got)
+}
+
 func TestReceivePackChangesTerminalSymbolicReference(t *testing.T) {
 	t.Parallel()
 	for _, action := range []string{"update", "delete"} {
