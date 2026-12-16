@@ -479,7 +479,7 @@ func (p *Parser) parentReader(parent *ObjectHeader) (io.ReaderAt, int64, error) 
 		return bytes.NewReader(b), int64(len(b)), nil
 	}
 
-	if parent.content != nil && parent.content.Len() > 0 {
+	if parent.content != nil && (parent.content.Len() > 0 || parent.Size == 0) {
 		return contents()
 	}
 
