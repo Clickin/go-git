@@ -485,6 +485,7 @@ func TestCheckAndRemoveReference(t *testing.T) {
 	forEachStorage(t, func(sto Storer, t *testing.T) {
 		ref := plumbing.NewReferenceFromStrings("refs/heads/x", "bc9968d75e48de59f0870ffb71f5e160bbbdcf52")
 		stale := plumbing.NewReferenceFromStrings("refs/heads/x", "482e0eada5de4039e6f216b45b3c9b683b83bfa1")
+		require.Implements(t, (*storer.ConditionalReferenceRemover)(nil), sto)
 		require.NoError(t, sto.SetReference(ref))
 		require.ErrorIs(t, storage.CheckAndRemoveReference(sto, stale), storage.ErrReferenceHasChanged)
 		got, err := sto.Reference(ref.Name())

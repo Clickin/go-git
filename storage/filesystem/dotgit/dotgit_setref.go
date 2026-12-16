@@ -10,7 +10,29 @@ import (
 	"github.com/go-git/go-git/v6/utils/ioutil"
 )
 
+// Lock the name, not the loose file: a packed-only reference has no
+// loose file, and opening a loose file for an unconditional set truncates it.
+func (d *DotGit) lockRef(name string) (func(*error), error) {
+	path := name + refLockSuffix
+	f, err := d.fs.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+	if err != nil {
+		return nil, err
+	}
+	return func(err *error) {
+		ioutil.CheckClose(f, err)
+		if removeErr := d.fs.Remove(path); *err == nil {
+			*err = removeErr
+		}
+	}, nil
+}
+
 func (d *DotGit) setRef(fileName, content string, old *plumbing.Reference) (err error) {
+	unlock, err := d.lockRef(fileName)
+	if err != nil {
+		return err
+	}
+	defer unlock(&err)
+
 	if billy.CapabilityCheck(d.fs, billy.ReadAndWriteCapability) {
 		return d.setRefRwfs(fileName, content, old)
 	}
