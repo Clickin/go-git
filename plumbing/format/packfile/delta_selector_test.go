@@ -1,6 +1,7 @@
 package packfile
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/stretchr/testify/suite"
@@ -249,6 +250,37 @@ func (s *DeltaSelectorSuite) TestWalkReleasesFirstDelta() {
 	s.Nil(first.Original, "entry zero has left the window")
 	s.Equal(original.Hash(), first.Hash())
 	s.Same(second, third.Base)
+}
+
+func (s *DeltaSelectorSuite) TestBigFileThreshold() {
+	hashes := []plumbing.Hash{s.hashes["o1"], s.hashes["o2"], s.hashes["o3"]}
+	s.ds.BigFileThreshold = 1500
+	objects, err := s.ds.ObjectsToPack(hashes, 10)
+	s.Require().NoError(err)
+	s.False(objects[1].IsDelta(), "the 2000-byte object must not be a base")
+	s.Same(objects[1], objects[2].Base, "the 1500-byte object is eligible")
+
+	s.ds.BigFileThreshold = 1499
+	objects, err = s.ds.ObjectsToPack(hashes, 10)
+	s.Require().NoError(err)
+	s.False(objects[1].IsDelta(), "the 1500-byte target is now too large")
+	s.False(objects[2].IsDelta(), "no eligible base remains")
+}
+
+func (s *DeltaSelectorSuite) TestDefaultDeltaPack() {
+	s.Zero(s.ds.BigFileThreshold)
+	hashes := []plumbing.Hash{s.hashes["o1"], s.hashes["o2"]}
+	base := newObjectToPack(s.store.Objects[hashes[0]])
+	target := s.store.Objects[hashes[1]]
+	delta, err := GetDelta(base.Object, target)
+	s.Require().NoError(err)
+	selection := fixedSelector{objects: []*ObjectToPack{base, newDeltaObjectToPack(base, target, delta)}}
+	var want, got bytes.Buffer
+	_, err = NewEncoder(&want, s.store, false, WithObjectSelector(selection)).Encode(hashes, 10)
+	s.Require().NoError(err)
+	_, err = NewEncoder(&got, s.store, false).Encode(hashes, 10)
+	s.Require().NoError(err)
+	s.Equal(want.Bytes(), got.Bytes())
 }
 
 func (s *DeltaSelectorSuite) TestMaxDepth() {

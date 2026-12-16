@@ -32,11 +32,16 @@ var applyDelta = map[plumbing.ObjectType]bool{
 // mid-stream stalls trip server timeouts.
 type DeltaSelector struct {
 	storer storer.EncodedObjectStorer
+
+	// BigFileThreshold excludes larger objects (in bytes) from new delta
+	// comparisons as either base or target. Zero means unlimited.
+	// Existing deltas can still be reused. Set before use.
+	BigFileThreshold uint64
 }
 
 // NewDeltaSelector returns a DeltaSelector backed by s.
 func NewDeltaSelector(s storer.EncodedObjectStorer) *DeltaSelector {
-	return &DeltaSelector{s}
+	return &DeltaSelector{storer: s}
 }
 
 // ObjectsToPack creates a list of ObjectToPack from the hashes
@@ -63,6 +68,9 @@ func (dw *DeltaSelector) ObjectsToPack(
 	var prev *ObjectToPack
 	i := -1
 	for _, obj := range otp {
+		if dw.BigFileThreshold != 0 && uint64(obj.Size()) > dw.BigFileThreshold {
+			continue
+		}
 		if prev == nil || prev.Type() != obj.Type() {
 			objectGroups = append(objectGroups, []*ObjectToPack{obj})
 			i++
