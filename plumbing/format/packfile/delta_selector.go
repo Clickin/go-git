@@ -255,7 +255,7 @@ func (dw *DeltaSelector) walk(
 	for i := range len(objectsToPack) {
 		// Clean up the index map and reconstructed delta objects for anything
 		// outside our pack window, to save memory.
-		if i > int(packWindow) {
+		if i >= int(packWindow) {
 			obj := objectsToPack[i-int(packWindow)]
 
 			delete(indexMap, obj.Hash())

@@ -236,6 +236,21 @@ func (s *DeltaSelectorSuite) TestObjectsToPack() {
 	s.Equal(0, otp[1].Depth)
 }
 
+func (s *DeltaSelectorSuite) TestWalkReleasesFirstDelta() {
+	base := newObjectToPack(s.store.Objects[s.hashes["target"]])
+	original := s.store.Objects[s.hashes["o1"]]
+	delta, err := GetDelta(base.Object, original)
+	s.Require().NoError(err)
+	first := newDeltaObjectToPack(base, original, delta)
+	second := newObjectToPack(s.store.Objects[s.hashes["o2"]])
+	third := newObjectToPack(s.store.Objects[s.hashes["o3"]])
+
+	s.Require().NoError(s.ds.walk([]*ObjectToPack{first, second, third}, 2))
+	s.Nil(first.Original, "entry zero has left the window")
+	s.Equal(original.Hash(), first.Hash())
+	s.Same(second, third.Base)
+}
+
 func (s *DeltaSelectorSuite) TestMaxDepth() {
 	dsl := s.ds.deltaSizeLimit(0, 0, int(maxDepth), true)
 	s.Equal(int64(0), dsl)
