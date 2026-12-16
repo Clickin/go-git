@@ -3,6 +3,7 @@ package transport
 import (
 	"bytes"
 	"context"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -149,4 +150,29 @@ func TestFilterAdvertisedOnlyWhenAllowed(t *testing.T) {
 			require.Contains(t, v2.String(), "fetch=shallow\n")
 		}
 	}
+}
+
+func FuzzParseFilterSpec(f *testing.F) {
+	for _, seed := range []string{
+		"blob:none", "blob:limit=1k", "tree:0", "tree:3", "object:type=tag",
+		"sparse:oid=main:.sparse", "combine:blob%3Alimit%3D1k+tree:1++object:type=tree",
+		"combine:combine%3Ablob%253Anone", "combine:", "combine:a~b", "blob:limit=18446744073709551615",
+	} {
+		f.Add(seed)
+	}
+	allowAll := filterPolicy{allow: true, fallback: true, treeMaxDepth: math.MaxUint64}
+
+	f.Fuzz(func(t *testing.T, spec string) {
+		parsed, err := parseFilterSpec(spec)
+		if err != nil {
+			return
+		}
+		require.NoError(t, allowAll.check(parsed))
+		filter, err := parsed.revlistFilter()
+		if err != nil {
+			require.ErrorIs(t, err, ErrFilterNotSupported)
+			return
+		}
+		require.GreaterOrEqual(t, filter.BlobLimit, int64(0))
+	})
 }
