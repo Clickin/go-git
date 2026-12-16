@@ -1,5 +1,7 @@
 package packfile
 
+import "strconv"
+
 const (
 	blksz          = 16
 	maxChainLength = 64
@@ -11,6 +13,10 @@ type deltaIndex struct {
 	table   []int
 	entries []int
 	mask    int
+}
+
+func (idx *deltaIndex) size() uint64 {
+	return uint64(cap(idx.table)+cap(idx.entries)) * (strconv.IntSize / 8)
 }
 
 func (idx *deltaIndex) init(buf []byte) {

@@ -267,8 +267,32 @@ func (s *DeltaSelectorSuite) TestBigFileThreshold() {
 	s.False(objects[2].IsDelta(), "no eligible base remains")
 }
 
+func (s *DeltaSelectorSuite) TestWindowMemory() {
+	other := newObject(plumbing.BlobObject, bytes.Repeat([]byte("x"), 1800))
+	h, err := s.store.SetEncodedObject(other)
+	s.Require().NoError(err)
+	hashes := []plumbing.Hash{
+		s.hashes["o1"], h, s.hashes["o2"], s.hashes["o3"],
+		s.hashes["smallBase"], s.hashes["smallTarget"],
+	}
+	objects, err := s.ds.ObjectsToPack(hashes, 10)
+	s.Require().NoError(err)
+	s.Same(objects[0], objects[2].Base)
+
+	for _, limit := range []uint64{2000 + 1800, 1} {
+		s.ds.WindowMemory = limit
+		objects, err = s.ds.ObjectsToPack(hashes, 10)
+		s.Require().NoError(err)
+		s.False(objects[2].IsDelta(), "limit %d: the oldest base and its index must be evicted", limit)
+		s.Same(objects[2], objects[3].Base, "limit %d: the newest base must remain", limit)
+	}
+	s.Nil(objects[3].Original, "evicted deltas release their originals")
+	s.Equal(s.hashes["o3"], objects[3].Hash())
+}
+
 func (s *DeltaSelectorSuite) TestDefaultDeltaPack() {
 	s.Zero(s.ds.BigFileThreshold)
+	s.Zero(s.ds.WindowMemory)
 	hashes := []plumbing.Hash{s.hashes["o1"], s.hashes["o2"]}
 	base := newObjectToPack(s.store.Objects[hashes[0]])
 	target := s.store.Objects[hashes[1]]

@@ -37,6 +37,12 @@ type DeltaSelector struct {
 	// comparisons as either base or target. Zero means unlimited.
 	// Existing deltas can still be reused. Set before use.
 	BigFileThreshold uint64
+
+	// WindowMemory budgets original sizes and delta indexes in bytes per
+	// object type. Before each target, discard the oldest bases over budget
+	// but keep one if the window count permits. Zero means unlimited.
+	// This is not a heap limit. Set before use.
+	WindowMemory uint64
 }
 
 // NewDeltaSelector returns a DeltaSelector backed by s.
@@ -255,18 +261,30 @@ func (dw *DeltaSelector) sort(objectsToPack []*ObjectToPack) {
 	sort.Sort(byTypeAndSize(objectsToPack))
 }
 
+type deltaWindow struct {
+	indexes map[plumbing.Hash]*deltaIndex
+	memory  uint64
+}
+
 func (dw *DeltaSelector) walk(
 	objectsToPack []*ObjectToPack,
 	packWindow uint,
 ) error {
-	indexMap := make(map[plumbing.Hash]*deltaIndex)
-	for i := range len(objectsToPack) {
-		// Clean up the index map and reconstructed delta objects for anything
-		// outside our pack window, to save memory.
-		if i >= int(packWindow) {
-			obj := objectsToPack[i-int(packWindow)]
-
-			delete(indexMap, obj.Hash())
+	window := deltaWindow{indexes: make(map[plumbing.Hash]*deltaIndex)}
+	first := 0
+	for i, target := range objectsToPack {
+		// The count includes the target. Trim prior bases by bytes before
+		// comparing, but always leave the newest base if the count allows.
+		for first < i && (uint(i-first) >= packWindow ||
+			(dw.WindowMemory != 0 && window.memory > dw.WindowMemory && i-first > 1)) {
+			obj := objectsToPack[first]
+			first++
+			window.memory -= uint64(obj.Size())
+			h := obj.Hash()
+			if idx := window.indexes[h]; idx != nil {
+				window.memory -= idx.size()
+				delete(window.indexes, h)
+			}
 
 			if obj.IsDelta() {
 				obj.SaveOriginalMetadata()
@@ -274,7 +292,7 @@ func (dw *DeltaSelector) walk(
 			}
 		}
 
-		target := objectsToPack[i]
+		window.memory += uint64(target.Size())
 
 		// If we already have a delta, we don't try to find a new one for this
 		// object. This happens when a delta is set to be reused from an existing
@@ -288,7 +306,7 @@ func (dw *DeltaSelector) walk(
 			continue
 		}
 
-		for j := i - 1; j >= 0 && i-j < int(packWindow); j-- {
+		for j := i - 1; j >= first; j-- {
 			base := objectsToPack[j]
 			// Objects must use only the same type as their delta base.
 			// Since objectsToPack is sorted by type and size, once we find
@@ -297,7 +315,7 @@ func (dw *DeltaSelector) walk(
 				break
 			}
 
-			if err := dw.tryToDeltify(indexMap, base, target); err != nil {
+			if err := dw.tryToDeltify(&window, base, target); err != nil {
 				return err
 			}
 		}
@@ -306,7 +324,7 @@ func (dw *DeltaSelector) walk(
 	return nil
 }
 
-func (dw *DeltaSelector) tryToDeltify(indexMap map[plumbing.Hash]*deltaIndex, base, target *ObjectToPack) error {
+func (dw *DeltaSelector) tryToDeltify(window *deltaWindow, base, target *ObjectToPack) error {
 	// Original object might not be present if we're reusing a delta, so we
 	// ensure it is restored.
 	if err := dw.restoreOriginal(target); err != nil {
@@ -339,14 +357,20 @@ func (dw *DeltaSelector) tryToDeltify(indexMap map[plumbing.Hash]*deltaIndex, ba
 		return nil
 	}
 
-	if _, ok := indexMap[base.Hash()]; !ok {
-		indexMap[base.Hash()] = new(deltaIndex)
+	h := base.Hash()
+	idx, cached := window.indexes[h]
+	if !cached {
+		idx = new(deltaIndex)
 	}
 
 	// Now we can generate the delta using originals
-	delta, err := getDelta(indexMap[base.Hash()], base.Original, target.Original)
+	delta, err := getDelta(idx, base.Original, target.Original)
 	if err != nil {
 		return err
+	}
+	if !cached {
+		window.indexes[h] = idx
+		window.memory += idx.size()
 	}
 
 	// if delta better than target
