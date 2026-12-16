@@ -97,7 +97,8 @@ type LowMemoryCapable interface {
 // are parsed.
 func NewParser(data io.Reader, opts ...ParserOption) *Parser {
 	p := &Parser{
-		objectFormat: format.DefaultObjectFormat,
+		objectFormat:  format.DefaultObjectFormat,
+		lowMemoryMode: true,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -112,17 +113,10 @@ func NewParser(data io.Reader, opts ...ParserOption) *Parser {
 	}
 
 	p.scanner = NewScanner(data, sopts...)
+	p.scanner.storage = p.storage
 
-	if p.storage != nil {
-		p.scanner.storage = p.storage
-
-		lm, ok := p.storage.(LowMemoryCapable)
-		p.lowMemoryMode = ok && lm.LowMemoryMode()
-	}
-
-	if p.scanner.seeker == nil {
-		p.lowMemoryMode = false
-	}
+	lm, ok := p.storage.(LowMemoryCapable)
+	p.lowMemoryMode = p.lowMemoryMode && ok && lm.LowMemoryMode() && p.scanner.seeker != nil
 	p.scanner.lowMemoryMode = p.lowMemoryMode
 	p.cache = newParserCache()
 

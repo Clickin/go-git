@@ -699,16 +699,23 @@ func TestParserDeltaCache(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		lowMemory bool
+		override  bool
 		wantRead  bool
 	}{
 		{name: "high memory"},
 		{name: "low memory", lowMemory: true, wantRead: true},
+		{name: "high memory override", lowMemory: true, override: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			s := &deltaReadStorage{Storage: memory.NewStorage(), lowMemory: tc.lowMemory}
-			_, err := packfile.NewParser(bytes.NewReader(pack), packfile.WithStorage(s)).Parse()
+			opts := []packfile.ParserOption{packfile.WithStorage(s)}
+			if tc.override {
+				opts = append(opts, packfile.WithHighMemoryMode())
+			}
+
+			_, err := packfile.NewParser(bytes.NewReader(pack), opts...).Parse()
 			require.NoError(t, err)
 			require.NoError(t, s.HasEncodedObject(midHash))
 			require.NoError(t, s.HasEncodedObject(leafHash))
