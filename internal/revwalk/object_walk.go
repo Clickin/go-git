@@ -23,14 +23,15 @@ type objectWalk struct {
 	// seen holds objects that are already in result or excluded by the
 	// haves side (haves tips and edge parents), with the type they were
 	// seen as: their own for commits and tags, the one their tree entry
-	// mode implies for trees and blobs. A seen tree is never walked
-	// again: everything below it is seen too, could not be read, or is
-	// omitted by filter. Anything that adds a tree here must uphold this.
+	// mode implies for trees and blobs. Only a shallower visit under
+	// a depth filter can reveal new entries below a seen tree.
 	// Objects filter omits are seen too, but not in result.
 	seen   map[plumbing.Hash]plumbing.ObjectType
 	result []plumbing.Hash
 
 	filter Filter
+	// Like Git’s seen_at_depth, but absent for haves, which are never revisited.
+	seenAtDepth map[plumbing.Hash]uint64
 	// given holds the commits among the wants, which filter never omits.
 	given map[plumbing.Hash]struct{}
 }
@@ -110,7 +111,7 @@ func (w *objectWalk) seedWants(wants []plumbing.Hash) error {
 			if err != nil {
 				return fmt.Errorf("getting tree %s: %w", h, err)
 			}
-			if err := w.collectTree(t, true); err != nil {
+			if err := w.collectTree(t, true, 0); err != nil {
 				return err
 			}
 		case plumbing.BlobObject:
@@ -447,7 +448,7 @@ func (w *objectWalk) collectCommit(lc *object.Commit) error {
 		return fmt.Errorf("getting tree for %s: %w", lc.Hash, err)
 	}
 
-	if err := w.collectTree(tree, false); err != nil {
+	if err := w.collectTree(tree, false, 0); err != nil {
 		return fmt.Errorf("collecting tree objects for %s: %w", lc.Hash, err)
 	}
 
@@ -467,19 +468,34 @@ func insertSorted(q *[]*object.Commit, c *object.Commit) {
 
 // collectTree recursively walks a tree, adding all unseen tree and blob
 // hashes the filter does not omit to result. A given tree, a want, is
-// added whatever the filter says, but its contents are filtered. A seen
-// tree is skipped without descending into it, as all of its contents are
-// seen as well. An object seen as a tree and used as a blob, or the other
-// way around, fails with plumbing.ErrInvalidType, as it does in Git.
-func (w *objectWalk) collectTree(t *object.Tree, given bool) error {
+// added whatever the filter says, but its contents are filtered. Git does not
+// count a user-given tree toward the depth of its entries.
+func (w *objectWalk) collectTree(t *object.Tree, given bool, depth uint64) error {
 	if typ, ok := w.seen[t.Hash]; ok {
-		return checkSeenType(t.Hash, typ, plumbing.TreeObject)
+		if depth >= w.seenAtDepth[t.Hash] {
+			return checkSeenType(t.Hash, typ, plumbing.TreeObject)
+		}
+	} else {
+		w.seen[t.Hash] = plumbing.TreeObject
+		if given || !w.filter.OmitTrees {
+			w.result = append(w.result, t.Hash)
+		}
 	}
-	w.seen[t.Hash] = plumbing.TreeObject
-	if given || !w.filter.OmitTrees {
-		w.result = append(w.result, t.Hash)
+	if w.seenAtDepth != nil {
+		w.seenAtDepth[t.Hash] = depth
+	}
+	if !given {
+		depth++
 	}
 	if w.filter.skipsTrees() {
+		return nil
+	}
+	if w.filter.TreeDepth > 0 && depth >= w.filter.TreeDepth {
+		// In a combine, a blob or type subfilter marks even the entries
+		// skipped by the depth subfilter as seen (Git's process_subfilter).
+		if w.seenAtDepth == nil {
+			markTreeEntriesSeen(w.s, t, w.seen)
+		}
 		return nil
 	}
 
@@ -492,14 +508,16 @@ func (w *objectWalk) collectTree(t *object.Tree, given bool) error {
 			if err := checkSeenType(e.Hash, seenTyp, typ); err != nil {
 				return err
 			}
-			continue
+			if typ != plumbing.TreeObject || depth >= w.seenAtDepth[e.Hash] {
+				continue
+			}
 		}
 		if typ == plumbing.TreeObject {
 			sub, err := object.GetTree(w.s, e.Hash)
 			if err != nil {
 				return fmt.Errorf("getting subtree %s: %w", e.Hash, err)
 			}
-			if err := w.collectTree(sub, false); err != nil {
+			if err := w.collectTree(sub, false, depth); err != nil {
 				return err
 			}
 			continue
@@ -546,6 +564,10 @@ func markTreeSeen(s storer.EncodedObjectStorer, t *object.Tree, seen map[plumbin
 		return
 	}
 	seen[t.Hash] = plumbing.TreeObject
+	markTreeEntriesSeen(s, t, seen)
+}
+
+func markTreeEntriesSeen(s storer.EncodedObjectStorer, t *object.Tree, seen map[plumbing.Hash]plumbing.ObjectType) {
 	for _, e := range t.Entries {
 		if e.Mode == filemode.Submodule {
 			continue

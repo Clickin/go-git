@@ -54,7 +54,8 @@ func TestUploadFilter(t *testing.T) {
 			want: &revwalk.Filter{OmitCommits: true, OmitBlobs: true, BlobLimit: 10},
 		},
 
-		{name: "tree depth past 0", config: allowFilterConfig, spec: "tree:1", err: ErrFilterNotSupported, msg: "depth 1"},
+		{name: "tree depth", config: allowFilterConfig, spec: "tree:1", want: &revwalk.Filter{TreeDepth: 1}},
+		{name: "strictest tree depth", config: allowFilterConfig, spec: "combine:tree:3+tree:1+tree:2", want: &revwalk.Filter{TreeDepth: 1}},
 		{name: "sparse:oid", config: allowFilterConfig, spec: "sparse:oid=main:.sparse", err: ErrFilterNotSupported, msg: "sparse:oid"},
 
 		{

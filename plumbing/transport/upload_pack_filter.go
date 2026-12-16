@@ -271,13 +271,12 @@ func (p filterPolicy) check(spec filterSpec) error {
 // revlistFilter returns what spec omits. A combine filter omits what any of
 // its sub-filters omits.
 //
-// shortcut: tree filters deeper than 0 and sparse:oid are refused, though
-// git serves them; implement them in revlist when a client needs them.
+// shortcut: refuse sparse:oid until the walk supports path matching.
 func (spec filterSpec) revlistFilter() (revwalk.Filter, error) {
 	switch spec.name {
 	case "tree":
 		if spec.depth > 0 {
-			return revwalk.Filter{}, filterRefusal(fmt.Sprintf("tree filter with depth %d not supported", spec.depth))
+			return revwalk.Filter{TreeDepth: spec.depth}, nil
 		}
 		return revwalk.Filter{OmitTrees: true, OmitBlobs: true}, nil
 	case "sparse:oid":
@@ -292,6 +291,9 @@ func (spec filterSpec) revlistFilter() (revwalk.Filter, error) {
 			f.OmitCommits = f.OmitCommits || sf.OmitCommits
 			f.OmitTrees = f.OmitTrees || sf.OmitTrees
 			f.OmitBlobs = f.OmitBlobs || sf.OmitBlobs
+			if sf.TreeDepth > 0 && (f.TreeDepth == 0 || sf.TreeDepth < f.TreeDepth) {
+				f.TreeDepth = sf.TreeDepth
+			}
 			if sf.BlobLimit > 0 && (f.BlobLimit == 0 || sf.BlobLimit < f.BlobLimit) {
 				f.BlobLimit = sf.BlobLimit
 			}

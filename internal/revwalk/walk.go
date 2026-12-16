@@ -24,6 +24,9 @@ type Filter struct {
 	// blob that is missing is returned, as git does, since its size
 	// cannot be read.
 	BlobLimit int64
+	// TreeDepth, if positive, excludes trees and blobs at this depth or
+	// deeper. The root is at zero; tree:0 uses OmitTrees and OmitBlobs.
+	TreeDepth uint64
 }
 
 // skipsTrees reports whether f omits everything below a tree, so the walk
@@ -40,6 +43,10 @@ func Objects(s storer.EncodedObjectStorer, wants, haves, shallows []plumbing.Has
 		return nil, err
 	}
 	w.filter = filter
+	// Only a pure depth filter can show an object on a later visit.
+	if filter.TreeDepth > 0 && !filter.OmitCommits && !filter.OmitTrees && !filter.OmitBlobs && filter.BlobLimit == 0 {
+		w.seenAtDepth = make(map[plumbing.Hash]uint64)
+	}
 	if filter.OmitCommits {
 		w.given = make(map[plumbing.Hash]struct{})
 	}

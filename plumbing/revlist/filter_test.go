@@ -39,6 +39,8 @@ func (s *RevListSuite) TestFilteredObjectsMatchesGit() {
 		{Name: "big", Mode: filemode.Regular, Hash: testMakeBlob(t, sto, big+"y")},
 		{Name: "d", Mode: filemode.Dir, Hash: dir},
 		{Name: "new", Mode: filemode.Regular, Hash: testMakeBlob(t, sto, "new\n")},
+		// Visit the same subtree at d/e first, then one level closer to the root.
+		{Name: "z", Mode: filemode.Dir, Hash: deep},
 	}), second)
 	tag := testMakeTag(t, sto, second)
 
@@ -51,6 +53,12 @@ func (s *RevListSuite) TestFilteredObjectsMatchesGit() {
 		{"blob:limit=3000", revwalk.Filter{BlobLimit: 3000}},
 		{"blob:limit=3001", revwalk.Filter{BlobLimit: 3001}},
 		{"tree:0", revwalk.Filter{OmitTrees: true, OmitBlobs: true}},
+		{"tree:1", revwalk.Filter{TreeDepth: 1}},
+		{"tree:2", revwalk.Filter{TreeDepth: 2}},
+		{"tree:3", revwalk.Filter{TreeDepth: 3}},
+		{"combine:tree:3+blob:limit=1k", revwalk.Filter{TreeDepth: 3, BlobLimit: 1024}},
+		{"combine:tree:2+tree:3", revwalk.Filter{TreeDepth: 2}},
+		{"combine:tree:2+blob:none", revwalk.Filter{TreeDepth: 2, OmitBlobs: true}},
 		{"object:type=tree", revwalk.Filter{OmitCommits: true, OmitBlobs: true}},
 		{"object:type=blob", revwalk.Filter{OmitCommits: true, OmitTrees: true}},
 		{"object:type=tag", revwalk.Filter{OmitCommits: true, OmitTrees: true, OmitBlobs: true}},
