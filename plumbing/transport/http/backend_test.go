@@ -361,6 +361,21 @@ func TestBackend_HTTP_E2E_PartialClone(t *testing.T) {
 
 	authed := fmt.Sprintf("http://u:p@%s/%s", strings.TrimPrefix(ep, "http://"), repoName)
 
+	run(t, repoDir, "git", "config", "uploadpackfilter.tree.allow", "false")
+	for _, version := range []string{"0", "2"} {
+		t.Run("refusal v"+version, func(t *testing.T) {
+			for _, url := range []string{"file://" + repoDir, authed} {
+				cmd := gitenv.Command("git", "-c", "protocol.version="+version, "clone", "--bare", "--filter=tree:0", url, "denied.git")
+				cmd.Dir = t.TempDir()
+				cmd.Env = append(cmd.Env, "LC_ALL=C")
+				out, err := cmd.CombinedOutput()
+				require.Error(t, err)
+				require.Contains(t, string(out), "remote error: filter 'tree' not supported")
+			}
+		})
+	}
+	run(t, repoDir, "git", "config", "--unset", "uploadpackfilter.tree.allow")
+
 	for _, version := range []string{"0", "2"} {
 		for _, filter := range []string{"blob:none", "blob:limit=1k", "tree:0"} {
 			t.Run("protocol v"+version+"/"+filter, func(t *testing.T) {

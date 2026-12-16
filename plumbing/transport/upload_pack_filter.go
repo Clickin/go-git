@@ -3,12 +3,14 @@ package transport
 import (
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/url"
 	"strconv"
 	"strings"
 
 	"github.com/go-git/go-git/v6/internal/revwalk"
+	"github.com/go-git/go-git/v6/plumbing/format/pktline"
 	"github.com/go-git/go-git/v6/storage"
 )
 
@@ -229,6 +231,21 @@ func parseCombineFilter(arg string) (filterSpec, error) {
 	return spec, nil
 }
 
+// Only policy refusals are safe to send to the client, not storage or
+// configuration errors. Git uses send_err_and_die for these refusals.
+type filterRefusal string
+
+func (e filterRefusal) Error() string { return string(e) }
+func (e filterRefusal) Unwrap() error { return ErrFilterNotSupported }
+
+func refuseFilter(w io.WriteCloser, err error) error {
+	if refusal, ok := errors.AsType[filterRefusal](err); ok {
+		_, _ = pktline.WriteError(w, refusal)
+	}
+	_ = w.Close()
+	return err
+}
+
 // check refuses a filter that p does not allow, as git's
 // die_if_using_banned_filter does: the filter itself first, then each
 // sub-filter of a combine filter.
@@ -238,10 +255,10 @@ func (p filterPolicy) check(spec filterSpec) error {
 		allowed = p.fallback
 	}
 	if !allowed {
-		return fmt.Errorf("%w: filter '%s' not supported", ErrFilterNotSupported, spec.name)
+		return filterRefusal(fmt.Sprintf("filter '%s' not supported", spec.name))
 	}
 	if spec.name == "tree" && spec.depth > p.treeMaxDepth {
-		return fmt.Errorf("%w: tree filter allows max depth %d, but got %d", ErrFilterNotSupported, p.treeMaxDepth, spec.depth)
+		return filterRefusal(fmt.Sprintf("tree filter allows max depth %d, but got %d", p.treeMaxDepth, spec.depth))
 	}
 	for _, sub := range spec.subs {
 		if err := p.check(sub); err != nil {
@@ -260,11 +277,11 @@ func (spec filterSpec) revlistFilter() (revwalk.Filter, error) {
 	switch spec.name {
 	case "tree":
 		if spec.depth > 0 {
-			return revwalk.Filter{}, fmt.Errorf("%w: tree filter with depth %d", ErrFilterNotSupported, spec.depth)
+			return revwalk.Filter{}, filterRefusal(fmt.Sprintf("tree filter with depth %d not supported", spec.depth))
 		}
 		return revwalk.Filter{OmitTrees: true, OmitBlobs: true}, nil
 	case "sparse:oid":
-		return revwalk.Filter{}, fmt.Errorf("%w: filter 'sparse:oid'", ErrFilterNotSupported)
+		return revwalk.Filter{}, filterRefusal("filter 'sparse:oid' not supported")
 	case "combine":
 		var f revwalk.Filter
 		for _, sub := range spec.subs {

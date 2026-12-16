@@ -130,7 +130,7 @@ func UploadPack(
 
 			filter, err = uploadFilter(st, string(upreq.Filter))
 			if err != nil {
-				return err
+				return refuseFilter(w, err)
 			}
 
 			wants = upreq.Wants
@@ -694,8 +694,7 @@ func serveFetchV2(ctx context.Context, st storage.Storer, w io.WriteCloser, args
 	// arguments, before acting on any of them.
 	filter, err := uploadFilter(st, string(args.Filter))
 	if err != nil {
-		_ = w.Close()
-		return true, err
+		return true, refuseFilter(w, err)
 	}
 
 	// No 'want' lines: the client guessed it didn't want anything. Upstream
