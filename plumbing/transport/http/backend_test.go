@@ -322,3 +322,72 @@ func TestBackend_HTTP_E2E_ShallowClone(t *testing.T) {
 		})
 	}
 }
+
+// TestBackend_HTTP_E2E_PartialClone checks that a git CLI partial clone over
+// protocols v0 and v2 receives from the go-git backend the objects native
+// upload-pack sends for the same filter, and that a blobless clone over v2
+// then fetches the blobs its checkout needs from the backend, which must send
+// a wanted blob even though the request carries the blob:none filter.
+func TestBackend_HTTP_E2E_PartialClone(t *testing.T) {
+	t.Parallel()
+
+	requireGitV2(t)
+
+	tmp := t.TempDir()
+	repoName := "partial.git"
+	repoDir := filepath.Join(tmp, repoName)
+	work := filepath.Join(tmp, "work")
+	require.NoError(t, os.MkdirAll(filepath.Join(work, "dir"), 0o755))
+	run(t, work, "git", "init")
+	run(t, work, "git", "symbolic-ref", "HEAD", "refs/heads/main")
+	run(t, work, "git", "config", "user.name", "tester")
+	run(t, work, "git", "config", "user.email", "tester@test")
+	for i := 1; i <= 2; i++ {
+		require.NoError(t, os.WriteFile(filepath.Join(work, "small"), fmt.Appendf(nil, "small %d\n", i), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(work, "big"), []byte(strings.Repeat(strconv.Itoa(i), 3000)), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(work, "dir", "deep"), fmt.Appendf(nil, "deep %d\n", i), 0o644))
+		run(t, work, "git", "add", ".")
+		run(t, work, "git", "commit", "-m", fmt.Sprintf("c%d", i))
+	}
+	run(t, tmp, "git", "clone", "--bare", work, repoName)
+	run(t, repoDir, "git", "config", "uploadpack.allowFilter", "true")
+
+	loader := transport.NewFilesystemLoader(osfs.New(tmp), false)
+	srv, err := internalhttp.FromLoader(loader)
+	require.NoError(t, err)
+	ep, err := srv.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = srv.Close() })
+
+	authed := fmt.Sprintf("http://u:p@%s/%s", strings.TrimPrefix(ep, "http://"), repoName)
+
+	for _, version := range []string{"0", "2"} {
+		for _, filter := range []string{"blob:none", "blob:limit=1k", "tree:0"} {
+			t.Run("protocol v"+version+"/"+filter, func(t *testing.T) {
+				t.Parallel()
+				dir := t.TempDir()
+				clone := func(name, url string) string {
+					run(t, dir, "git", "-c", "protocol.version="+version, "clone", "--bare", "--filter="+filter, url, name)
+					list := gitenv.Command("git", "cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)")
+					list.Dir = filepath.Join(dir, name)
+					out, err := list.Output()
+					require.NoError(t, err)
+					return string(out)
+				}
+				native := clone("native.git", "file://"+repoDir)
+				require.Equal(t, native, clone("gogit.git", authed))
+			})
+		}
+	}
+
+	// Only over v2: over v0 the client wants a blob only if the server
+	// advertises allow-reachable-sha1-in-want or the like, so a blobless
+	// checkout fails against native upload-pack too without that setting.
+	dir := t.TempDir()
+	runV2(t, dir, "git", "-c", "protocol.version=2", "clone", "--filter=blob:none", authed, "blobless")
+	cloned := filepath.Join(dir, "blobless")
+	require.Contains(t, gitOut(t, cloned, "rev-list", "--objects", "--missing=print", "--all"),
+		"?"+gitOut(t, work, "rev-parse", "HEAD~1:big"), "the clone must leave out the blobs its checkout does not need")
+	require.Equal(t, strings.Repeat("2", 3000), gitOut(t, cloned, "show", "HEAD:big"))
+	require.Equal(t, "", gitOut(t, cloned, "status", "--porcelain"))
+}

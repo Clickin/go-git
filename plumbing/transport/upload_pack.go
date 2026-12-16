@@ -13,6 +13,7 @@ import (
 
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/internal/reference"
+	"github.com/go-git/go-git/v6/internal/revwalk"
 	"github.com/go-git/go-git/v6/plumbing"
 	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/format/packfile"
@@ -118,6 +119,7 @@ func UploadPack(
 	var caps capability.List
 	var wants []plumbing.Hash
 	var plan *shallowPlan
+	var filter *revwalk.Filter
 	firstRound := true
 	for !done {
 		if firstRound {
@@ -126,10 +128,9 @@ func UploadPack(
 				return fmt.Errorf("decoding upload-request: %w", err)
 			}
 
-			// filter is never advertised, so refuse a filter line as
-			// upload-pack does with uploadpack.allowFilter unset.
-			if upreq.Filter != "" {
-				return fmt.Errorf("%w: %q", ErrFilterNotSupported, upreq.Filter)
+			filter, err = uploadFilter(st, string(upreq.Filter))
+			if err != nil {
+				return err
 			}
 
 			wants = upreq.Wants
@@ -301,7 +302,7 @@ func UploadPack(
 		return fmt.Errorf("closing reader: %w", err)
 	}
 
-	objs, err := plan.objects(st, wants, haves)
+	objs, err := plan.objects(st, wants, haves, filter)
 	if err != nil {
 		_ = w.Close()
 		return fmt.Errorf("getting objects to upload: %w", err)
@@ -689,12 +690,12 @@ func serveFetchV2(ctx context.Context, st storage.Storer, w io.WriteCloser, args
 	haves := args.Haves
 	done := args.Done
 
-	// fetch=filter is not advertised. Upstream rejects the argument as an
-	// unexpected line before acting on any other, so do the same rather than
-	// send a pack the client takes for a filtered one.
-	if args.Filter != "" {
+	// Upstream parses and checks the filter argument while reading the
+	// arguments, before acting on any of them.
+	filter, err := uploadFilter(st, string(args.Filter))
+	if err != nil {
 		_ = w.Close()
-		return true, fmt.Errorf("%w: %q", ErrFilterNotSupported, args.Filter)
+		return true, err
 	}
 
 	// No 'want' lines: the client guessed it didn't want anything. Upstream
@@ -790,7 +791,7 @@ func serveFetchV2(ctx context.Context, st storage.Storer, w io.WriteCloser, args
 		out.ShallowInfo = &packp.ShallowInfo{Shallows: plan.shallows, Unshallows: plan.unshallows}
 	}
 
-	objs, err := plan.objects(st, wants, haves)
+	objs, err := plan.objects(st, wants, haves, filter)
 	if err != nil {
 		_ = w.Close()
 		return true, fmt.Errorf("getting objects to upload: %w", err)
@@ -998,13 +999,20 @@ func knownClientShallows(st storage.Storer, shallows []plumbing.Hash) ([]plumbin
 }
 
 // objects returns the objects to pack for a plan, or for an unbounded fetch
-// when p is nil.
-func (p *shallowPlan) objects(st storage.Storer, wants, haves []plumbing.Hash) ([]plumbing.Hash, error) {
-	if p == nil {
+// when p is nil, without those filter omits when it is not nil.
+func (p *shallowPlan) objects(st storage.Storer, wants, haves []plumbing.Hash, filter *revwalk.Filter) ([]plumbing.Hash, error) {
+	var grafts []plumbing.Hash
+	if p != nil {
+		wants = slices.Concat(wants, p.extraWants)
+		grafts = p.grafts
+	}
+	switch {
+	case filter != nil:
+		return revwalk.Objects(st, wants, haves, grafts, *filter)
+	case p == nil:
 		return objectsToUpload(st, wants, haves)
 	}
-	wants = slices.Concat(wants, p.extraWants)
-	return revlist.ObjectsWithShallows(st, wants, haves, p.grafts)
+	return revlist.ObjectsWithShallows(st, wants, haves, grafts)
 }
 
 // unshallowedCommits returns the client's shallow commits that a deepen to

@@ -85,6 +85,13 @@ func AdvertiseRefs(
 		ar.Capabilities.Set(capability.Sideband)
 		ar.Capabilities.Set(capability.NoProgress)
 		ar.Capabilities.Set(capability.Shallow)
+		policy, err := loadFilterPolicy(st)
+		if err != nil {
+			return err
+		}
+		if policy.allow {
+			ar.Capabilities.Set(capability.Filter)
+		}
 	}
 	ar.Capabilities.Set(capability.ObjectFormat, objectFormat(st).String())
 
@@ -134,9 +141,13 @@ func AdvertiseCapabilities(_ context.Context, st storage.Storer, w io.Writer, se
 		return fmt.Errorf("%w: %s", ErrUnsupportedService, service)
 	}
 
+	caps, err := serverV2Capabilities(st)
+	if err != nil {
+		return err
+	}
 	adv := &packp.CapabilityAdv{
 		Version:      protocol.V2,
-		Capabilities: serverV2Capabilities(st),
+		Capabilities: caps,
 	}
 	return adv.Encode(w)
 }
@@ -148,24 +159,32 @@ func AdvertiseCapabilities(_ context.Context, st storage.Storer, w io.Writer, se
 //
 // The fetch "shallow" feature covers the whole deepen family (deepen <n>,
 // deepen-since, deepen-not and deepen-relative), all of which are handled, so
-// it is advertised as the single token upstream uses.
+// it is advertised as the single token upstream uses. The "filter" feature
+// is advertised, as upstream does, when uploadpack.allowFilter is set.
 //
 // TODO: advertise these once implemented:
 //   - ls-refs=unborn       report an unborn HEAD on an empty repository
-//   - fetch=filter         partial-clone object filters
 //   - fetch=ref-in-want    want-ref negotiation
 //   - fetch=sideband-all   sideband for the entire response, not just the packfile
 //   - fetch=packfile-uris  offload pack data to out-of-band URIs
 //   - fetch=wait-for-done  negotiate-only fetch (git fetch --negotiate-only)
 //   - server-option        process client "server-option" lines
 //   - object-info          object size/type queries without a fetch
-func serverV2Capabilities(st storage.Storer) capability.List {
+func serverV2Capabilities(st storage.Storer) (capability.List, error) {
 	var caps capability.List
+	policy, err := loadFilterPolicy(st)
+	if err != nil {
+		return caps, err
+	}
+	fetch := "shallow"
+	if policy.allow {
+		fetch += " filter"
+	}
 	caps.Set(capability.Agent, capability.DefaultAgent())
 	caps.Set(capability.LsRefs)
-	caps.Set(capability.FetchCmd, "shallow")
+	caps.Set(capability.FetchCmd, fetch)
 	caps.Set(capability.ObjectFormat, objectFormat(st).String())
-	return caps
+	return caps, nil
 }
 
 // objectFormat returns the repository's object format for an advertisement,

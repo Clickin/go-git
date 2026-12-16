@@ -212,7 +212,7 @@ tag fetching; Git's default shallow clone can still fetch tags.
 | `allow-tip-sha1-in-want`       | ✅           |       |
 | `allow-reachable-sha1-in-want` | ❌           |       |
 | `push-cert=<nonce>`            | ❌           |       |
-| `filter`                       | ⚠️ (partial) | Fetching with a filter is supported and records the partial clone (promisor-marked packs, `remote.<name>.promisor` and `partialclonefilter`), so git accepts the result. go-git cannot fetch the withheld objects back on demand, so reading one fails rather than backfilling it. Not offered when serving. |
+| `filter`                       | ⚠️ (partial) | Fetching with a filter is supported and records the partial clone (promisor-marked packs, `remote.<name>.promisor` and `partialclonefilter`), so git accepts the result. go-git cannot fetch the withheld objects back on demand, so reading one fails rather than backfilling it. When serving, offered with `uploadpack.allowFilter` and checked against `uploadpackfilter.*`; `tree:<depth>` past 0 and `sparse:oid` are refused. |
 | `session-id=<session id>`      | ❌           |       |
 
 ## Transport Schemes

@@ -1,13 +1,17 @@
 package transport
 
 import (
+	"bytes"
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/internal/revwalk"
+	"github.com/go-git/go-git/v6/plumbing/protocol"
 	"github.com/go-git/go-git/v6/storage/memory"
+	"github.com/go-git/go-git/v6/utils/ioutil"
 )
 
 const allowFilterConfig = "[uploadpack]\n\tallowFilter = true\n"
@@ -116,5 +120,32 @@ func TestUploadFilter(t *testing.T) {
 			}
 			require.ErrorContains(t, err, tc.msg)
 		})
+	}
+}
+
+func TestFilterAdvertisedOnlyWhenAllowed(t *testing.T) {
+	t.Parallel()
+
+	for _, allowed := range []bool{false, true} {
+		st := storageWithConfig(t, "")
+		if allowed {
+			st = storageWithConfig(t, allowFilterConfig)
+		}
+
+		var v0 bytes.Buffer
+		require.NoError(t, AdvertiseRefs(context.Background(), st, ioutil.WriteNopCloser(&v0), UploadPackService, false, protocol.V0))
+		require.Equal(t, allowed, bytes.Contains(v0.Bytes(), []byte(" filter")), "upload-pack v0 advertisement: %q", v0.String())
+
+		var push bytes.Buffer
+		require.NoError(t, AdvertiseRefs(context.Background(), st, ioutil.WriteNopCloser(&push), ReceivePackService, false, protocol.V0))
+		require.NotContains(t, push.String(), "filter", "receive-pack never filters")
+
+		var v2 bytes.Buffer
+		require.NoError(t, AdvertiseCapabilities(context.Background(), st, &v2, UploadPackService))
+		if allowed {
+			require.Contains(t, v2.String(), "fetch=shallow filter\n")
+		} else {
+			require.Contains(t, v2.String(), "fetch=shallow\n")
+		}
 	}
 }
