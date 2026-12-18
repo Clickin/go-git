@@ -46,7 +46,23 @@ var ErrInvalidPath = fmt.Errorf("invalid path")
 //
 // [1]: https://github.com/git/git/blob/v2.54.0/read-cache.c#L987-L1048
 func ValidTreePath(p string) error {
+	return validTreePath(p, false)
+}
+
+// ValidArchiveEntry permits literal whitespace in ZIP entry names, but
+// retains the traversal and metadata checks applied to worktree paths.
+func ValidArchiveEntry(p string) error {
+	if strings.Contains(p, "/") || strings.HasPrefix(p, "\\") {
+		return fmt.Errorf("%w: %q", ErrInvalidPath, p)
+	}
+	return validTreePath(p, true)
+}
+
+func validTreePath(p string, archive bool) error {
 	for i := 0; i < len(p); i++ {
+		if archive && (p[i] == '\t' || p[i] == '\n' || p[i] == '\r') {
+			continue
+		}
 		if p[i] < 0x20 || p[i] == 0x7f {
 			return fmt.Errorf("%w %q: contains control character", ErrInvalidPath, p)
 		}

@@ -1,7 +1,9 @@
 package archive
 
 import (
+	"archive/zip"
 	"bytes"
+	"io/fs"
 	"strings"
 	"testing"
 	"time"
@@ -456,6 +458,38 @@ func TestResolveTreeish_AnnotatedTags(t *testing.T) {
 			tt.assert(t, tag)
 		})
 	}
+}
+
+func TestWriteZipArchiveEntries(t *testing.T) {
+	t.Parallel()
+	st := memory.NewStorage()
+	blob := func(data string) plumbing.Hash {
+		o := &plumbing.MemoryObject{}
+		o.SetType(plumbing.BlobObject)
+		_, err := o.Write([]byte(data))
+		require.NoError(t, err)
+		h, err := st.SetEncodedObject(o)
+		require.NoError(t, err)
+		return h
+	}
+	target := blob("target")
+	tree := &object.Tree{Entries: []object.TreeEntry{
+		{Name: ".gitattributes", Mode: filemode.Regular, Hash: blob("omit export-ignore\n")},
+		{Name: "link", Mode: filemode.Symlink, Hash: target},
+		{Name: "module", Mode: filemode.Submodule, Hash: target},
+		{Name: "omit", Mode: filemode.Regular, Hash: target},
+		{Name: "tab\tline\n", Mode: filemode.Regular, Hash: target},
+	}}
+	var buf bytes.Buffer
+	require.NoError(t, WriteZipArchive(st, &buf, tree, nil, "", nil, time.Now()))
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	require.NoError(t, err)
+	require.Len(t, zr.File, 4)
+	assert.Equal(t, fs.ModeSymlink, zr.File[1].Mode().Type())
+	assert.Equal(t, "module/", zr.File[2].Name)
+	assert.Equal(t, "tab\tline\n", zr.File[3].Name)
+	tree.Entries[0].Name = ".."
+	assert.Error(t, WriteZipArchive(st, &buf, tree, nil, "", nil, time.Now()))
 }
 
 func TestWriteTarArchive_RejectsOversizedSymlinkTarget(t *testing.T) {
