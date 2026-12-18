@@ -15,6 +15,10 @@ import (
 // tree diff. Match exact objects first, then score regular files by copied
 // bytes. No copies, directory inference or special basename pre-pass.
 func DetectGitRenames(ctx context.Context, changes Changes) (Changes, error) {
+	return detectGitRenames(ctx, changes, false)
+}
+
+func detectGitRenames(ctx context.Context, changes Changes, merge bool) (Changes, error) {
 	var src, dst []ChangeEntry
 	var out Changes
 	exact := map[plumbing.Hash][]int{}
@@ -34,7 +38,11 @@ func DetectGitRenames(ctx context.Context, changes Changes) (Changes, error) {
 		out = append(out, &Change{From: src[i], To: dst[j], Similarity: score})
 		src[i], dst[j] = empty, empty
 	}
+	matched := map[plumbing.Hash]bool{}
 	for j, d := range dst {
+		if merge && (matched[d.TreeEntry.Hash] || len(exact[d.TreeEntry.Hash]) > 1) {
+			return nil, errAmbiguousRename
+		}
 		best := -1
 		for _, i := range exact[d.TreeEntry.Hash] {
 			if src[i] == empty || src[i].TreeEntry.Mode&0170000 != d.TreeEntry.Mode&0170000 {
@@ -49,19 +57,31 @@ func DetectGitRenames(ctx context.Context, changes Changes) (Changes, error) {
 			}
 		}
 		if best >= 0 {
+			if merge {
+				matched[d.TreeEntry.Hash] = true
+			}
 			pair(best, j, 100)
 		}
 	}
 	used := func(e ChangeEntry) bool { return e == empty }
 	src = slices.DeleteFunc(src, used)
 	dst = slices.DeleteFunc(dst, used)
-	const limit = 1000
+	limit := 1000
+	if merge {
+		limit = 7000
+		if len(dst) > 0 && len(src) > limit*limit/len(dst) {
+			return nil, errRenameLimit
+		}
+	}
 	if len(src) > 0 && len(dst) > 0 && len(src) <= limit*limit/len(dst) {
 		candidates, err := gitCandidates(ctx, src, dst)
 		if err != nil {
 			return nil, err
 		}
 		for _, p := range candidates {
+			if merge && (src[p.deleted] == empty || dst[p.added] == empty) {
+				return nil, errAmbiguousRename
+			}
 			if src[p.deleted] != empty && dst[p.added] != empty {
 				pair(p.deleted, p.added, p.score/600)
 			}
