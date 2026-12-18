@@ -16,6 +16,8 @@ import (
 type Change struct {
 	From ChangeEntry
 	To   ChangeEntry
+	// Similarity is the percentage of copied bytes for DetectGitRenames pairs.
+	Similarity int
 }
 
 var empty ChangeEntry

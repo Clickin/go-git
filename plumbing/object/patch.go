@@ -11,6 +11,7 @@ import (
 
 	dmp "github.com/sergi/go-diff/diffmatchpatch"
 
+	"github.com/go-git/go-git/v6/internal/pathutil"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/filemode"
 	fdiff "github.com/go-git/go-git/v6/plumbing/format/diff"
@@ -26,6 +27,33 @@ func getPatch(message string, changes ...*Change) (*Patch, error) {
 }
 
 func getPatchContext(ctx context.Context, message string, changes ...*Change) (*Patch, error) {
+	// Preserve TreeEntryFile's path checks for the legacy unquoted encoder.
+	for _, c := range changes {
+		for _, e := range []ChangeEntry{c.From, c.To} {
+			if e != empty && !isSubmodule(e) {
+				if err := pathutil.ValidTreePath(e.TreeEntry.Name); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	return Changes(changes).patch(ctx, message, diff.Do)
+}
+
+// Algorithm compares two files line by line.
+type Algorithm func(string, string) []dmp.Diff
+
+// PatchWithAlgorithm builds a patch using diff.Histogram, diff.Myers or diff.Do.
+// Paths are raw tree names, not filesystem paths. Use fdiff.NewGitEncoder
+// rather than Patch.String to quote control characters.
+func (changes Changes) PatchWithAlgorithm(ctx context.Context, algorithm Algorithm) (*Patch, error) {
+	if algorithm == nil {
+		algorithm = diff.Do
+	}
+	return changes.patch(ctx, "", algorithm)
+}
+
+func (changes Changes) patch(ctx context.Context, message string, algorithm Algorithm) (*Patch, error) {
 	if len(changes) == 0 {
 		return &Patch{message: message}, nil
 	}
@@ -38,7 +66,15 @@ func getPatchContext(ctx context.Context, message string, changes ...*Change) (*
 		default:
 		}
 
-		fp, err := filePatchWithContext(ctx, c)
+		if c.From != empty && c.To != empty && c.From.TreeEntry.Mode&0170000 != c.To.TreeEntry.Mode&0170000 {
+			split, err := Changes{{From: c.From}, {To: c.To}}.patch(ctx, "", algorithm)
+			if err != nil {
+				return nil, err
+			}
+			filePatches = append(filePatches, split.filePatches...)
+			continue
+		}
+		fp, err := filePatchWithContext(ctx, c, algorithm)
 		if err != nil {
 			return nil, err
 		}
@@ -49,35 +85,48 @@ func getPatchContext(ctx context.Context, message string, changes ...*Change) (*
 	return &Patch{message, filePatches}, nil
 }
 
-func filePatchWithContext(ctx context.Context, c *Change) (fdiff.FilePatch, error) {
-	// Submodules (gitlinks) are not blob objects, so their contents cannot be
-	// read as files. Git represents them in a diff by a single
-	// "Subproject commit <hash>" line, so build that content synthetically
-	// instead of dropping the change from the patch.
+func filePatchWithContext(ctx context.Context, c *Change, algorithm Algorithm) (fdiff.FilePatch, error) {
+	fp := &textFilePatch{from: c.From, to: c.To, similarity: c.Similarity}
+	var fromContent, toContent string
 	if isSubmodule(c.From) || isSubmodule(c.To) {
-		return submoduleFilePatch(ctx, c)
-	}
+		fromContent, toContent = submoduleContent(c.From), submoduleContent(c.To)
+	} else {
+		from, err := patchFile(c.From)
+		if err != nil {
+			return nil, err
+		}
+		to, err := patchFile(c.To)
+		if err != nil {
+			return nil, err
+		}
+		var fIsBinary, tIsBinary bool
+		fromContent, fIsBinary, err = fileContent(from)
+		if err != nil {
+			return nil, err
+		}
 
-	from, to, err := c.Files()
-	if err != nil {
-		return nil, err
-	}
-	fromContent, fIsBinary, err := fileContent(from)
-	if err != nil {
-		return nil, err
-	}
+		toContent, tIsBinary, err = fileContent(to)
+		if err != nil {
+			return nil, err
+		}
 
-	toContent, tIsBinary, err := fileContent(to)
-	if err != nil {
-		return nil, err
+		if fIsBinary || tIsBinary {
+			return fp, nil
+		}
 	}
-
-	if fIsBinary || tIsBinary {
-		return &textFilePatch{from: c.From, to: c.To}, nil
+	var diffs []dmp.Diff
+	switch {
+	case fromContent == toContent:
+		if fromContent != "" {
+			diffs = []dmp.Diff{{Type: dmp.DiffEqual, Text: fromContent}}
+		}
+	case fromContent == "":
+		diffs = []dmp.Diff{{Type: dmp.DiffInsert, Text: toContent}}
+	case toContent == "":
+		diffs = []dmp.Diff{{Type: dmp.DiffDelete, Text: fromContent}}
+	default:
+		diffs = algorithm(fromContent, toContent)
 	}
-
-	diffs := diff.Do(fromContent, toContent)
-
 	chunks := make([]fdiff.Chunk, 0, len(diffs))
 	for _, d := range diffs {
 		select {
@@ -99,11 +148,8 @@ func filePatchWithContext(ctx context.Context, c *Change) (fdiff.FilePatch, erro
 		chunks = append(chunks, &textChunk{d.Text, op})
 	}
 
-	return &textFilePatch{
-		chunks: chunks,
-		from:   c.From,
-		to:     c.To,
-	}, nil
+	fp.chunks = chunks
+	return fp, nil
 }
 
 func isSubmodule(e ChangeEntry) bool {
@@ -121,40 +167,17 @@ func submoduleContent(e ChangeEntry) string {
 	return fmt.Sprintf("Subproject commit %s\n", e.TreeEntry.Hash)
 }
 
-// submoduleFilePatch builds a file patch for a change that adds, removes or
-// updates a submodule.
-func submoduleFilePatch(ctx context.Context, c *Change) (fdiff.FilePatch, error) {
-	fromContent := submoduleContent(c.From)
-	toContent := submoduleContent(c.To)
-
-	diffs := diff.Do(fromContent, toContent)
-
-	chunks := make([]fdiff.Chunk, 0, len(diffs))
-	for _, d := range diffs {
-		select {
-		case <-ctx.Done():
-			return nil, ErrCanceled
-		default:
-		}
-
-		var op fdiff.Operation
-		switch d.Type {
-		case dmp.DiffEqual:
-			op = fdiff.Equal
-		case dmp.DiffDelete:
-			op = fdiff.Delete
-		case dmp.DiffInsert:
-			op = fdiff.Add
-		}
-
-		chunks = append(chunks, &textChunk{d.Text, op})
+// Read by object ID only. Never pass raw tree names (e.g. tabs) to a
+// filesystem-facing File; they are quoted separately by the encoder.
+func patchFile(e ChangeEntry) (*File, error) {
+	if e == empty {
+		return nil, nil
 	}
-
-	return &textFilePatch{
-		chunks: chunks,
-		from:   c.From,
-		to:     c.To,
-	}, nil
+	blob, err := GetBlob(e.Tree.s, e.TreeEntry.Hash)
+	if err != nil {
+		return nil, err
+	}
+	return NewFile("", e.TreeEntry.Mode, blob), nil
 }
 
 func fileContent(f *File) (content string, isBinary bool, err error) {
@@ -243,9 +266,12 @@ func (f *changeEntryWrapper) Empty() bool {
 }
 
 // textFilePatch is an implementation of fdiff.FilePatch interface
+func (tf *textFilePatch) Similarity() int { return tf.similarity }
+
 type textFilePatch struct {
-	chunks   []fdiff.Chunk
-	from, to ChangeEntry
+	similarity int
+	chunks     []fdiff.Chunk
+	from, to   ChangeEntry
 }
 
 func (tf *textFilePatch) Files() (from, to fdiff.File) {
@@ -264,7 +290,7 @@ func (tf *textFilePatch) Files() (from, to fdiff.File) {
 }
 
 func (tf *textFilePatch) IsBinary() bool {
-	return len(tf.chunks) == 0
+	return tf.chunks == nil
 }
 
 func (tf *textFilePatch) Chunks() []fdiff.Chunk {

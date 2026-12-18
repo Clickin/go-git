@@ -27,9 +27,9 @@ var (
 	}
 )
 
-// UnifiedEncoder encodes an unified diff into the provided Writer. It does not
-// support similarity index for renames or sorting hash representations.
+// UnifiedEncoder encodes a unified diff into the provided Writer.
 type UnifiedEncoder struct {
+	git *GitOptions
 	io.Writer
 
 	// contextLines is the count of unchanged lines that will appear surrounding
@@ -84,8 +84,16 @@ func (e *UnifiedEncoder) Encode(patch Patch) error {
 	}
 
 	for _, filePatch := range patch.FilePatches() {
-		e.writeFilePatchHeader(sb, filePatch)
 		g := newHunksGenerator(filePatch.Chunks(), e.contextLines)
+		if e.git != nil {
+			if err := e.gitHeader(sb, filePatch); err != nil {
+				return err
+			}
+			g.git = true
+			gitHunks(sb, g, e.color)
+			continue
+		}
+		e.writeFilePatchHeader(sb, filePatch)
 		for _, hunk := range g.Generate() {
 			hunk.writeTo(sb, e.color)
 		}
@@ -173,6 +181,7 @@ func (e *UnifiedEncoder) appendPathLines(lines []string, fromPath, toPath string
 }
 
 type hunksGenerator struct {
+	git                         bool
 	fromLine, toLine            int
 	ctxLines                    int
 	chunks                      []Chunk
@@ -252,6 +261,9 @@ func (g *hunksGenerator) processHunk(i int, op Operation) {
 // addLineNumbers obtains the line numbers in a new chunk.
 func (g *hunksGenerator) addLineNumbers(la, lb, linesBefore, i int, op Operation) (cla, clb int) {
 	cla = la - linesBefore
+	if g.git {
+		return cla, lb - linesBefore + 1
+	}
 	// we need to search for a reference for the next diff
 	switch {
 	case linesBefore != 0 && g.ctxLines != 0:
