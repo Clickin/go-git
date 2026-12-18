@@ -478,8 +478,18 @@ func readTreeEntryMode(r *bufio.Reader) (filemode.FileMode, error) {
 // ".gitignore"/".mailmap". Callers that need to emit such bytes for
 // testing or recovery should write them directly via
 // plumbing.EncodedObject rather than through this method.
-func (t *Tree) Encode(o plumbing.EncodedObject) (err error) {
-	if err := t.Validate(); err != nil {
+func (t *Tree) Encode(o plumbing.EncodedObject) error {
+	return t.encode(o, pathutil.ValidTreePath)
+}
+
+// EncodeBare permits literal tabs and line breaks in Git filenames when
+// rewriting a tree without materializing its entries in a worktree.
+func (t *Tree) EncodeBare(o plumbing.EncodedObject) error {
+	return t.encode(o, pathutil.ValidArchiveEntry)
+}
+
+func (t *Tree) encode(o plumbing.EncodedObject, checkName func(string) error) (err error) {
+	if err := t.validate(checkName); err != nil {
 		return err
 	}
 
@@ -528,7 +538,9 @@ func (t *Tree) Encode(o plumbing.EncodedObject) (err error) {
 // malformed trees.
 //
 // [1]: https://github.com/git/git/blob/v2.54.0/fsck.c#L616-L800
-func (t *Tree) Validate() error {
+func (t *Tree) Validate() error { return t.validate(pathutil.ValidTreePath) }
+
+func (t *Tree) validate(checkName func(string) error) error {
 	var errs []error
 	add := func(err error) {
 		errs = append(errs, fmt.Errorf("%w: %w", ErrInvalidTree, err))
@@ -550,7 +562,7 @@ func (t *Tree) Validate() error {
 		case strings.ContainsRune(e.Name, '/'):
 			add(fmt.Errorf("entry name %q contains a slash", e.Name))
 		default:
-			if err := pathutil.ValidTreePath(e.Name); err != nil {
+			if err := checkName(e.Name); err != nil {
 				add(err)
 			}
 			if _, dup := seen[e.Name]; dup {

@@ -386,13 +386,13 @@ func TestCheckAndSetReference(t *testing.T) {
 
 	forEachStorage(t, func(sto Storer, t *testing.T) {
 		err := sto.SetReference(
-			plumbing.NewReferenceFromStrings("refs/foo", "482e0eada5de4039e6f216b45b3c9b683b83bfa"),
+			plumbing.NewReferenceFromStrings("refs/foo", "482e0eada5de4039e6f216b45b3c9b683b83bfa1"),
 		)
 		require.NoError(t, err)
 
 		err = sto.CheckAndSetReference(
 			plumbing.NewReferenceFromStrings("refs/foo", "bc9968d75e48de59f0870ffb71f5e160bbbdcf52"),
-			plumbing.NewReferenceFromStrings("refs/foo", "482e0eada5de4039e6f216b45b3c9b683b83bfa"),
+			plumbing.NewReferenceFromStrings("refs/foo", "482e0eada5de4039e6f216b45b3c9b683b83bfa1"),
 		)
 		require.NoError(t, err)
 

@@ -1490,35 +1490,6 @@ func (d *DotGit) readReferenceFrom(rd io.Reader, name string) (ref *plumbing.Ref
 	return plumbing.NewReferenceFromStrings(name, line), nil
 }
 
-// checkReferenceAndTruncate reads the reference from the given file, or the `pack-refs` file if
-// the file was empty. Then it checks that the old reference matches the stored reference and
-// truncates the file.
-func (d *DotGit) checkReferenceAndTruncate(f billy.File, old *plumbing.Reference) error {
-	if old == nil {
-		return nil
-	}
-
-	ref, err := d.readReferenceFrom(f, old.Name().String())
-	if errors.Is(err, ErrEmptyRefFile) {
-		// This may happen if the reference is being read from a newly created file.
-		// In that case, try getting the reference from the packed refs file.
-		ref, err = d.packedRef(old.Name())
-	}
-
-	if err != nil {
-		return err
-	}
-
-	if ref.Hash() != old.Hash() {
-		return storage.ErrReferenceHasChanged
-	}
-	_, err = f.Seek(0, io.SeekStart)
-	if err != nil {
-		return err
-	}
-	return f.Truncate(0)
-}
-
 // SetRef stores a reference, optionally checking that old matches the current value.
 // The reference name must pass the write checks described by DotGit, and the
 // target of a symbolic reference must pass the read checks.
@@ -1666,34 +1637,29 @@ func (d *DotGit) removeRef(name plumbing.ReferenceName, old *plumbing.Reference)
 		return err
 	}
 
-	unlock, err := d.lockRef(name.String())
-	if err != nil {
-		return err
-	}
-	defer unlock(&err)
-
-	if old != nil {
-		ref, err := d.Ref(name)
-		if err != nil {
-			return err
+	return d.withRefFile(name.String(), refLockSuffix, func(_ billy.File) (bool, error) {
+		if old != nil {
+			ref, err := d.Ref(name)
+			if err != nil {
+				return false, err
+			}
+			if *ref != *old {
+				return false, storage.ErrReferenceHasChanged
+			}
 		}
-		if *ref != *old {
-			return storage.ErrReferenceHasChanged
-		}
-	}
-
-	path := d.fs.Join(".", name.String())
-	_, err = d.fs.Stat(path)
-	if err == nil {
-		err = d.fs.Remove(path)
-		// Drop down to remove it from the packed refs file, too.
-	}
-
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-
-	return d.rewritePackedRefsWithoutRef(name)
+		// Keep packed-refs.lock until the loose file is gone: otherwise pack-refs
+		// can copy the loose tip back immediately after the packed rename.
+		return false, d.withRefFile(packedRefsPath, refLockSuffix, func(_ billy.File) (bool, error) {
+			if err := d.withRefFile(packedRefsPath, ".new", func(tmp billy.File) (bool, error) { return d.copyPackedWithout(name, tmp) }); err != nil {
+				return false, err
+			}
+			err := d.fs.Remove(name.String())
+			if os.IsNotExist(err) {
+				err = nil
+			}
+			return false, err
+		})
+	})
 }
 
 func refsRecvFunc(refs *[]*plumbing.Reference, seen map[plumbing.ReferenceName]bool) refsRecv {
@@ -1774,28 +1740,15 @@ func (d *DotGit) openAndLockPackedRefs(doCreate bool) (
 	return f, nil
 }
 
-func (d *DotGit) rewritePackedRefsWithoutRef(name plumbing.ReferenceName) (err error) {
-	pr, err := d.openAndLockPackedRefs(false)
+func (d *DotGit) copyPackedWithout(name plumbing.ReferenceName, tmp billy.File) (bool, error) {
+	pr, err := d.fs.Open(packedRefsPath)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
 	if err != nil {
-		return err
+		return false, err
 	}
-	if pr == nil {
-		return nil
-	}
-	defer ioutil.CheckClose(pr, &err)
-
-	// Creating the temp file in the same directory as the target file
-	// improves our chances for rename operation to be atomic.
-	tmp, err := d.fs.TempFile("", tmpPackedRefsPrefix)
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer func() {
-		ioutil.CheckClose(tmp, &err)
-		_ = d.fs.Remove(tmpName) // don't check err, we might have renamed it
-	}()
-
+	defer pr.Close()
 	s := bufio.NewScanner(pr)
 	found, dropping := false, false
 	for s.Scan() {
@@ -1808,7 +1761,7 @@ func (d *DotGit) rewritePackedRefsWithoutRef(name plumbing.ReferenceName) (err e
 
 		ref, err := d.processLine(line)
 		if err != nil {
-			return err
+			return false, err
 		}
 
 		if ref != nil && ref.Name() == name {
@@ -1817,19 +1770,15 @@ func (d *DotGit) rewritePackedRefsWithoutRef(name plumbing.ReferenceName) (err e
 		}
 
 		if _, err := fmt.Fprintln(tmp, line); err != nil {
-			return err
+			return false, err
 		}
 	}
 
 	if err := s.Err(); err != nil {
-		return err
+		return false, err
 	}
 
-	if !found {
-		return nil
-	}
-
-	return d.rewritePackedRefsWhileLocked(tmp, pr)
+	return found, nil
 }
 
 // process lines from a packed-refs file

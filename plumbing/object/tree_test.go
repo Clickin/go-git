@@ -2331,6 +2331,17 @@ func TestTreeEncodeRejectsDuplicateEntries(t *testing.T) {
 	}
 }
 
+func TestTreeEncodeBare(t *testing.T) {
+	entry := TreeEntry{Mode: filemode.Regular, Name: "tab\tline\n", Hash: plumbing.NewHash(strings.Repeat("1", 40))}
+	tree := Tree{Entries: []TreeEntry{entry}}
+	require.Error(t, tree.Encode(new(plumbing.MemoryObject)))
+	require.NoError(t, tree.EncodeBare(new(plumbing.MemoryObject)))
+	for _, bad := range []string{".git", "..", "a/b", "a\x00b", "a\x01b"} {
+		tree.Entries[0].Name = bad
+		require.Error(t, tree.EncodeBare(new(plumbing.MemoryObject)), bad)
+	}
+}
+
 // TestTreeEncodeRejectsDangerousNames pins the entry-name validation in
 // Tree.Encode: a tree assembled in memory with components that
 // pathutil.ValidTreePath refuses must fail at the encoder boundary so
