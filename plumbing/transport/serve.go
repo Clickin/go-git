@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
+	"strings"
 
 	"github.com/go-git/go-git/v6/internal/reference"
 	"github.com/go-git/go-git/v6/plumbing"
@@ -71,7 +73,13 @@ func AdvertiseRefs(
 	if forPush {
 		// TODO: support thin-pack
 		ar.Capabilities.Set(capability.NoThin)
-		// TODO: support atomic
+		atomic, err := supportsAtomicPush(st)
+		if err != nil {
+			return err
+		}
+		if atomic {
+			ar.Capabilities.Set(capability.Atomic)
+		}
 		ar.Capabilities.Set(capability.DeleteRefs)
 		ar.Capabilities.Set(capability.ReportStatus)
 		ar.Capabilities.Set(capability.PushOptions)
@@ -121,6 +129,36 @@ func AdvertiseRefs(
 	}
 
 	return ar.Encode(w)
+}
+
+func supportsAtomicPush(st storage.Storer) (bool, error) {
+	// Undoing a create must not delete another writer's replacement.
+	if _, ok := st.(storer.ConditionalReferenceRemover); !ok {
+		return false, nil
+	}
+	cfg, err := st.Config()
+	if err != nil {
+		return false, err
+	}
+	if cfg.Raw == nil || !cfg.Raw.HasSection("receive") {
+		return true, nil
+	}
+	receive := cfg.Raw.Section("receive")
+	if !receive.HasOption("advertiseAtomic") {
+		return true, nil
+	}
+	value := receive.Option("advertiseAtomic")
+	switch strings.ToLower(value) {
+	case "true", "yes", "on":
+		return true, nil
+	case "", "false", "no", "off":
+		return false, nil
+	}
+	n, err := strconv.ParseInt(value, 0, 32)
+	if err != nil {
+		return false, fmt.Errorf("invalid boolean for receive.advertiseAtomic: %q", value)
+	}
+	return n != 0, nil
 }
 
 // AdvertiseCapabilities implements the Protocol v2 capability advertisement for

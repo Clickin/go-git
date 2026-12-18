@@ -29,6 +29,16 @@ type ReferenceStorer interface {
 	PackRefs() error
 }
 
+// ConditionalReferenceRemover is an optional capability of a ReferenceStorer.
+type ConditionalReferenceRemover interface {
+	// CheckAndRemoveReference removes old.Name() only if the stored reference
+	// still matches old, without dereferencing symbolic references. Compare
+	// the reference type and the object ID or symbolic target under the same
+	// writer exclusion as removal. Return plumbing.ErrReferenceNotFound for
+	// nil or absent references and storage.ErrReferenceHasChanged on mismatch.
+	CheckAndRemoveReference(old *plumbing.Reference) error
+}
+
 // ReferenceIter is a generic closable interface for iterating over references.
 type ReferenceIter interface {
 	Next() (*plumbing.Reference, error)

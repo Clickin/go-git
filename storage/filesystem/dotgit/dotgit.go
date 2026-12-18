@@ -1649,12 +1649,41 @@ func (d *DotGit) packedRef(name plumbing.ReferenceName) (*plumbing.Reference, er
 // RemoveRef removes a reference by name.
 // It permits invalid-format names but rejects unsafe paths as described by DotGit.
 func (d *DotGit) RemoveRef(name plumbing.ReferenceName) error {
+	return d.removeRef(name, nil)
+}
+
+// CheckAndRemoveRef removes the loose and packed copies only if the visible
+// reference still matches old.
+func (d *DotGit) CheckAndRemoveRef(old *plumbing.Reference) error {
+	if old == nil {
+		return plumbing.ErrReferenceNotFound
+	}
+	return d.removeRef(old.Name(), old)
+}
+
+func (d *DotGit) removeRef(name plumbing.ReferenceName, old *plumbing.Reference) (err error) {
 	if err := validReferenceName(name); err != nil {
 		return err
 	}
 
+	unlock, err := d.lockRef(name.String())
+	if err != nil {
+		return err
+	}
+	defer unlock(&err)
+
+	if old != nil {
+		ref, err := d.Ref(name)
+		if err != nil {
+			return err
+		}
+		if *ref != *old {
+			return storage.ErrReferenceHasChanged
+		}
+	}
+
 	path := d.fs.Join(".", name.String())
-	_, err := d.fs.Stat(path)
+	_, err = d.fs.Stat(path)
 	if err == nil {
 		err = d.fs.Remove(path)
 		// Drop down to remove it from the packed refs file, too.
@@ -1850,6 +1879,10 @@ func (d *DotGit) walkReferencesTree(refs *[]*plumbing.Reference, relPath []strin
 		}
 
 		ref, err := d.readReferenceFile(".", strings.Join(newRelPath, "/"))
+		// Ignore empty writer locks, not pre-existing refs with invalid names.
+		if errors.Is(err, ErrEmptyRefFile) && strings.HasSuffix(f.Name(), refLockSuffix) {
+			continue
+		}
 		if os.IsNotExist(err) {
 			// a race happened, and our file is gone now
 			continue

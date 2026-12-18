@@ -1269,6 +1269,203 @@ func receiveExpectedOld(t *testing.T, st storage.Storer, cmd *packp.Command) (st
 	return response.String(), err
 }
 
+func TestReceivePackAtomicSupport(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, value string
+		supported   bool
+	}{
+		{"default", "", true},
+		{"enabled", "yes", true},
+		{"nonzero", "2", true},
+		{"empty", "", false},
+		{"invalid", "bad", false},
+		{"disabled", "FaLsE", false},
+		{"off", "off", false},
+		{"zero", "0", false},
+		{"legacy", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var st storage.Storer = memory.NewStorage()
+			if tc.name == "legacy" {
+				st = struct{ storage.Storer }{st}
+			}
+			if tc.value != "" || tc.name == "empty" {
+				cfg, err := st.Config()
+				require.NoError(t, err)
+				cfg.Raw.Section("receive").SetOption("advertiseAtomic", tc.value)
+				require.NoError(t, st.SetConfig(cfg))
+			}
+			old := storeReceiveObject(t, st, "old")
+			cmd := deleteCmd("refs/tags/a", old)
+			require.NoError(t, st.SetReference(plumbing.NewHashReference(cmd.Name, old)))
+			var out bytes.Buffer
+			err := ReceivePack(context.Background(), st, nil, ioutil.WriteNopCloser(&out),
+				&ReceivePackRequest{AdvertiseRefs: true})
+			if tc.name == "invalid" {
+				require.ErrorContains(t, err, "receive.advertiseAtomic")
+				return
+			}
+			require.NoError(t, err)
+			var adv packp.AdvRefs
+			require.NoError(t, adv.Decode(&out))
+			assert.Equal(t, tc.supported, adv.Capabilities.Supports(capability.Atomic))
+			if tc.supported {
+				return
+			}
+
+			err = ReceivePack(context.Background(), st, receivePackRequest(t, []*packp.Command{cmd}, capability.Atomic),
+				ioutil.WriteNopCloser(&out), &ReceivePackRequest{StatelessRPC: true})
+			assert.ErrorContains(t, err, "atomic push is not supported")
+			_, err = st.Reference(cmd.Name)
+			require.NoError(t, err)
+			_, err = receiveExpectedOld(t, st, cmd)
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestReceivePackAtomic(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		wantErr error
+		reason  string
+	}{
+		{"success", nil, ""},
+		{"invalid name", ErrFunnyRefname, "funny refname"},
+		{"stale update", storage.ErrReferenceHasChanged, "atomic transaction failed"},
+		{"stale delete", storage.ErrReferenceHasChanged, "atomic transaction failed"},
+		{"occupied create", ErrUpdateReference, "atomic transaction failed"},
+		{"missing update", ErrUpdateReference, "atomic transaction failed"},
+		{"concurrent update", storage.ErrReferenceHasChanged, "atomic transaction failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := memory.NewStorage()
+			old := storeReceiveObject(t, base, "old")
+			next := storeReceiveObject(t, base, "next")
+			other := storeReceiveObject(t, base, "other")
+			for _, name := range []plumbing.ReferenceName{"refs/tags/update", "refs/tags/delete", "refs/tags/last"} {
+				require.NoError(t, base.SetReference(plumbing.NewHashReference(name, old)))
+			}
+			last := &packp.Command{Name: "refs/tags/last", Old: old, New: next}
+			cmds := []*packp.Command{
+				{Name: "refs/tags/create", New: next},
+				{Name: "refs/tags/update", Old: old, New: next},
+				deleteCmd("refs/tags/delete", old),
+				last,
+			}
+			st := &receiveConcurrentReferenceStorage{Storer: base, change: func() error { return nil }}
+			peerReason := tc.reason
+			wantLast := old
+			switch tc.name {
+			case "invalid name":
+				last.Name = "HEAD"
+				peerReason = "atomic push failure"
+			case "stale update":
+				last.Old = other
+			case "stale delete":
+				last.Old, last.New = other, plumbing.ZeroHash
+			case "occupied create":
+				last.Old = plumbing.ZeroHash
+			case "missing update":
+				last.Name = "refs/tags/missing"
+			case "concurrent update":
+				wantLast = other
+				st.change = func() error {
+					return base.SetReference(plumbing.NewHashReference(last.Name, other))
+				}
+			}
+
+			var applied []*packp.Command
+			opts := &ReceivePackRequest{StatelessRPC: true}
+			opts.Hooks.PostReceive = func(_ context.Context, info *PostReceiveInfo) error {
+				applied = info.Commands
+				return nil
+			}
+			var out bytes.Buffer
+			err := ReceivePack(context.Background(), st, receivePackRequest(t, cmds, capability.Atomic),
+				ioutil.WriteNopCloser(&out), opts)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Contains(t, out.String(), "unpack ok\n")
+			if tc.wantErr == nil {
+				require.Len(t, applied, len(cmds))
+				wantLast = next
+			} else {
+				assert.Empty(t, applied)
+				assert.Equal(t, tc.name == "concurrent update", st.called)
+				assert.Contains(t, out.String(), "ng "+last.Name.String()+" "+tc.reason+"\n")
+			}
+			for _, cmd := range cmds[:3] {
+				want := cmd.Old
+				if tc.wantErr == nil {
+					want = cmd.New
+					assert.Contains(t, out.String(), "ok "+cmd.Name.String()+"\n")
+				} else {
+					assert.Contains(t, out.String(), "ng "+cmd.Name.String()+" "+peerReason+"\n")
+				}
+				ref, err := base.Reference(cmd.Name)
+				if want.IsZero() {
+					assert.ErrorIs(t, err, plumbing.ErrReferenceNotFound)
+				} else {
+					require.NoError(t, err)
+					assert.Equal(t, want, ref.Hash())
+				}
+			}
+			ref, err := base.Reference("refs/tags/last")
+			require.NoError(t, err)
+			assert.Equal(t, wantLast, ref.Hash())
+		})
+	}
+}
+
+func TestReceivePackAtomicStopsAtFirstInvalidName(t *testing.T) {
+	t.Parallel()
+	st := memory.NewStorage()
+	old := storeReceiveObject(t, st, "old")
+	cmds := []*packp.Command{deleteCmd("refs/tags/missing", old), deleteCmd("HEAD", old), deleteCmd("CONFIG", old)}
+	var out bytes.Buffer
+	err := ReceivePack(context.Background(), st, receivePackRequest(t, cmds, capability.Atomic),
+		ioutil.WriteNopCloser(&out), &ReceivePackRequest{StatelessRPC: true})
+	require.ErrorIs(t, err, ErrFunnyRefname)
+	assert.Contains(t, out.String(), "ng HEAD funny refname\n")
+	assert.Contains(t, out.String(), "ng CONFIG atomic push failure\n")
+	assert.Contains(t, out.String(), "ng refs/tags/missing atomic push failure\n")
+}
+
+func TestReceivePackAtomicRollbackPreservesConcurrentChange(t *testing.T) {
+	t.Parallel()
+	base := memory.NewStorage()
+	old := storeReceiveObject(t, base, "old")
+	next := storeReceiveObject(t, base, "next")
+	other := storeReceiveObject(t, base, "other")
+	cmds := []*packp.Command{
+		{Name: "refs/tags/create", New: next},
+		deleteCmd("refs/tags/delete", old),
+		{Name: "refs/tags/update", Old: old, New: next},
+	}
+	for _, cmd := range cmds[1:] {
+		require.NoError(t, base.SetReference(plumbing.NewHashReference(cmd.Name, old)))
+	}
+	st := &receiveConcurrentReferenceStorage{Storer: base, change: func() error {
+		require.NoError(t, base.SetReference(plumbing.NewHashReference("refs/tags/delete", other)))
+		return base.SetReference(plumbing.NewHashReference("refs/tags/update", other))
+	}}
+	var out bytes.Buffer
+	err := ReceivePack(context.Background(), st, receivePackRequest(t, cmds, capability.Atomic),
+		ioutil.WriteNopCloser(&out), &ReceivePackRequest{StatelessRPC: true})
+	require.ErrorIs(t, err, storage.ErrReferenceHasChanged)
+	assert.ErrorContains(t, err, "rolling back refs/tags/delete")
+	assert.Equal(t, len(cmds), strings.Count(out.String(), "atomic transaction failed\n"))
+	ref, err := base.Reference("refs/tags/delete")
+	require.NoError(t, err)
+	assert.Equal(t, other, ref.Hash())
+	_, err = base.Reference("refs/tags/create")
+	assert.ErrorIs(t, err, plumbing.ErrReferenceNotFound)
+}
+
 func TestReceivePackChecksExpectedOld(t *testing.T) {
 	t.Parallel()
 	for _, action := range []string{"update", "delete"} {
@@ -1331,8 +1528,9 @@ func TestReceivePackCreatePreservesDanglingSymbolicReference(t *testing.T) {
 
 type receiveConcurrentReferenceStorage struct {
 	storage.Storer
-	change func() error
-	called bool
+	change       func() error
+	beforeRemove func() error
+	called       bool
 }
 
 func (s *receiveConcurrentReferenceStorage) CheckAndSetReference(ref, old *plumbing.Reference) error {
@@ -1374,6 +1572,33 @@ func TestReceivePackUpdatePreservesConcurrentReferenceChange(t *testing.T) {
 			}
 		})
 	}
+}
+
+func (s *receiveConcurrentReferenceStorage) CheckAndRemoveReference(old *plumbing.Reference) error {
+	if s.beforeRemove != nil {
+		if err := s.beforeRemove(); err != nil {
+			return err
+		}
+	}
+	return storage.CheckAndRemoveReference(s.Storer, old)
+}
+
+func TestReceivePackDeletePreservesConcurrentReferenceChange(t *testing.T) {
+	t.Parallel()
+	base := memory.NewStorage()
+	old := storeReceiveObject(t, base, "old")
+	next := plumbing.NewHashReference("refs/tags/main", storeReceiveObject(t, base, "next"))
+	require.NoError(t, base.SetReference(plumbing.NewHashReference(next.Name(), old)))
+
+	st := &receiveConcurrentReferenceStorage{Storer: base, beforeRemove: func() error {
+		return base.SetReference(next)
+	}}
+	out, err := receiveExpectedOld(t, st, &packp.Command{Name: next.Name(), Old: old})
+	assert.ErrorIs(t, err, storage.ErrReferenceHasChanged)
+	assert.Contains(t, out, "ng refs/tags/main ")
+	got, err := base.Reference(next.Name())
+	require.NoError(t, err)
+	assert.Equal(t, next, got)
 }
 
 func TestReceivePackChangesTerminalSymbolicReference(t *testing.T) {
