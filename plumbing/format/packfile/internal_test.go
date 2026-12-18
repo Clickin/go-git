@@ -21,6 +21,22 @@ import (
 	gogitbinary "github.com/go-git/go-git/v6/utils/binary"
 )
 
+func TestParserEmptyBase(t *testing.T) {
+	t.Parallel()
+
+	pack, _ := buildTestPack(t,
+		testPackObject{typ: plumbing.BlobObject},
+		testPackObject{
+			typ:       plumbing.REFDeltaObject,
+			reference: testObjectHash(plumbing.BlobObject, nil),
+			content:   buildDelta(0, 1, insertOp([]byte("x"))),
+		},
+	)
+
+	_, err := NewParser(bytes.NewBuffer(pack)).Parse()
+	require.NoError(t, err)
+}
+
 func TestParserRejectsDeepDeltaChain(t *testing.T) {
 	t.Parallel()
 

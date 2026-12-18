@@ -43,10 +43,9 @@ func WithObjectFormat(of config.ObjectFormat) ParserOption {
 // time perspective, but yielding much more allocations, which in the
 // long run could make the application slower due to GC pressure.
 //
-// When the parser is being used without a storage, this is enabled
-// automatically, as it can't operate without it. Some storage types
-// may no support low memory mode (i.e. memory storage), for storage
-// types that do support it, this becomes an opt-in feature.
+// This option overrides the storage's low-memory preference. High-memory
+// mode is automatic unless the storage requests low-memory mode and the
+// pack source is seekable.
 //
 // When enabled the inflated content of all delta objects (ofs and ref)
 // will be loaded into cache, making it faster to navigate through them.
