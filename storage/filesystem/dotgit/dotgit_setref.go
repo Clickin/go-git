@@ -40,8 +40,10 @@ func (d *DotGit) setRef(fileName, content string, old *plumbing.Reference) error
 			if err != nil && !errors.Is(err, plumbing.ErrReferenceNotFound) {
 				return false, err
 			}
+			// A zero old value means "absent" (git) or a stored zero hash (go-git callers).
 			create := old.Type() == plumbing.HashReference && old.Hash().IsZero()
-			if old.Name().String() != fileName || create != (current == nil) || (current != nil && *current != *old) {
+			unchanged := current != nil && *current == *old
+			if old.Name().String() != fileName || !(unchanged || create && current == nil) {
 				return false, storage.ErrReferenceHasChanged
 			}
 		}

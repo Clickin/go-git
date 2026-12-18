@@ -93,3 +93,15 @@ func TestNativeReferenceCAS(t *testing.T) {
 		require.Equal(t, want.Hash().String(), run("", "rev-parse", name))
 	}
 }
+
+func TestSetRefZeroOld(t *testing.T) {
+	d := New(osfs.New(t.TempDir()))
+	name := plumbing.ReferenceName("refs/heads/x")
+	zero := plumbing.NewHashReference(name, plumbing.ZeroHash)
+	one := plumbing.NewHashReference(name, plumbing.NewHash("1111111111111111111111111111111111111111"))
+	two := plumbing.NewHashReference(name, plumbing.NewHash("2222222222222222222222222222222222222222"))
+	require.NoError(t, d.SetRef(one, zero))                                 // absent: create
+	require.ErrorIs(t, d.SetRef(two, zero), storage.ErrReferenceHasChanged) // exists: create-only fails
+	require.NoError(t, d.SetRef(zero, one))
+	require.NoError(t, d.SetRef(two, zero)) // stored zero hash still matches
+}
