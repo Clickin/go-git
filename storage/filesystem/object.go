@@ -673,6 +673,37 @@ func (s *ObjectStorage) encodedObjectType(h plumbing.Hash) (typ plumbing.ObjectT
 	})
 }
 
+// ForEachPackForReuse visits local packs with a fully checksum-verified
+// index. A missing or concurrently replaced pack is just a cache miss.
+// The reader and index are borrowed only for the duration of visit.
+func (s *ObjectStorage) ForEachPackForReuse(visit func(io.ReadSeeker, *idxfile.MemoryIndex) error) error {
+	if err := s.requireIndex(); err != nil {
+		return nil
+	}
+	s.muI.RLock()
+	packs := s.packs
+	s.muI.RUnlock()
+	for _, p := range packs {
+		idx, ok := p.idx.(*idxfile.MemoryIndex)
+		if !ok {
+			checked, err := s.loadMemoryIndexValue(p.h)
+			if err != nil {
+				continue
+			}
+			idx = checked.(*idxfile.MemoryIndex)
+		}
+		f, err := s.dir.ObjectPack(p.h)
+		if err != nil {
+			continue
+		}
+		err = visit(f, idx)
+		if err = errors.Join(err, f.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *ObjectStorage) packfile(idx idxfile.Index, pack plumbing.Hash) (*packfile.Packfile, error) {
 	return packfile.NewPackfile(nil,
 		packfile.WithPackHandle(func() (packfile.PackHandle, error) {

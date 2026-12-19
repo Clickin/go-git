@@ -36,6 +36,9 @@ type filterPolicy struct {
 // value git cannot parse is an error, as git dies on it.
 func loadFilterPolicy(st storage.Storer) (filterPolicy, error) {
 	p := filterPolicy{fallback: true, allowed: map[string]bool{}, treeMaxDepth: math.MaxUint64}
+	if view, ok := st.(*uploadStorage); ok {
+		p.allow = view.allowFilter
+	}
 	cfg, err := st.Config()
 	if err != nil {
 		return p, err

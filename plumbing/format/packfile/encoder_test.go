@@ -94,6 +94,16 @@ func (s *EncoderSuite) TestMaxObjectSize() {
 	s.NotEqual(true, hash.IsZero())
 }
 
+func (s *EncoderSuite) TestNoWindowStreamsBeforeReadingNextObject() {
+	o := s.store.NewEncodedObject()
+	o.SetType(plumbing.BlobObject)
+	h, err := s.store.SetEncodedObject(o)
+	s.Require().NoError(err)
+	_, err = s.enc.Encode([]plumbing.Hash{h, plumbing.ZeroHash}, 0)
+	s.ErrorIs(err, plumbing.ErrObjectNotFound)
+	s.Greater(s.buf.Len(), 12) // header and first entry, no footer
+}
+
 func (s *EncoderSuite) TestHashNotFound() {
 	h, err := s.enc.Encode([]plumbing.Hash{plumbing.NewHash("BAD")}, 10)
 	s.Equal(plumbing.ZeroHash, h)

@@ -2,11 +2,12 @@ package idxfile
 
 import (
 	"bytes"
+	"cmp"
 	"crypto"
 	encbin "encoding/binary"
 	"fmt"
 	"io"
-	"sort"
+	"slices"
 	"sync"
 
 	"github.com/go-git/go-git/v6/plumbing"
@@ -364,32 +365,46 @@ func (idx *MemoryIndex) EntriesWithPrefix(prefix []byte) (EntryIter, error) {
 
 // EntriesByOffset implements the Index interface.
 func (idx *MemoryIndex) EntriesByOffset() (EntryIter, error) {
-	count, err := idx.Count()
+	order, err := idx.PackOrder()
 	if err != nil {
 		return nil, err
 	}
+	return &idxfileEntryOffsetIter{idx: idx, entries: order}, nil
+}
 
-	iter := &idxfileEntryOffsetIter{
-		entries: make(entriesByOffset, count),
-	}
+// PackPosition locates an index row without allocating a second copy of
+// each hash and CRC. Positions belong to the index that returned them.
+type PackPosition struct {
+	Offset       uint64
+	bucket, slot uint32
+}
 
-	entries, err := idx.Entries()
+// PackOrder returns compact positions ordered by offset in the pack.
+func (idx *MemoryIndex) PackOrder() ([]PackPosition, error) {
+	n, err := idx.Count()
 	if err != nil {
 		return nil, err
 	}
-
-	for pos := 0; int64(pos) < count; pos++ {
-		entry, err := entries.Next()
-		if err != nil {
-			return nil, err
+	rows := make([]PackPosition, 0, n)
+	for b, offsets := range idx.Offset32 {
+		for slot := range len(offsets) / 4 {
+			off, err := idx.getOffset(b, slot)
+			if err != nil {
+				return nil, err
+			}
+			rows = append(rows, PackPosition{off, uint32(b), uint32(slot)})
 		}
-
-		iter.entries[pos] = entry
 	}
+	slices.SortFunc(rows, func(a, b PackPosition) int { return cmp.Compare(a.Offset, b.Offset) })
+	return rows, nil
+}
 
-	sort.Sort(iter.entries)
-
-	return iter, nil
+// Entry reads this position from the originating memory index.
+func (p PackPosition) Entry(idx *MemoryIndex) Entry {
+	b, i := int(p.bucket), int(p.slot)
+	size := idx.idSize()
+	h, _ := plumbing.FromBytes(idx.Names[b][i*size : (i+1)*size])
+	return Entry{Hash: h, CRC32: idx.getCRC32(b, i), Offset: p.Offset}
 }
 
 func (idx *MemoryIndex) idSize() int {
@@ -546,7 +561,8 @@ type Entry struct {
 }
 
 type idxfileEntryOffsetIter struct {
-	entries entriesByOffset
+	idx     *MemoryIndex
+	entries []PackPosition
 	pos     int
 }
 
@@ -555,27 +571,12 @@ func (i *idxfileEntryOffsetIter) Next() (*Entry, error) {
 		return nil, io.EOF
 	}
 
-	entry := i.entries[i.pos]
+	entry := i.entries[i.pos].Entry(i.idx)
 	i.pos++
-
-	return entry, nil
+	return &entry, nil
 }
 
 func (i *idxfileEntryOffsetIter) Close() error {
 	i.pos = len(i.entries) + 1
 	return nil
-}
-
-type entriesByOffset []*Entry
-
-func (o entriesByOffset) Len() int {
-	return len(o)
-}
-
-func (o entriesByOffset) Less(i, j int) bool {
-	return o[i].Offset < o[j].Offset
-}
-
-func (o entriesByOffset) Swap(i, j int) {
-	o[i], o[j] = o[j], o[i]
 }

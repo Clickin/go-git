@@ -17,6 +17,7 @@ import (
 	"github.com/go-git/go-git/v6/plumbing/cache"
 	"github.com/go-git/go-git/v6/plumbing/filemode"
 	"github.com/go-git/go-git/v6/plumbing/format/packfile"
+	"github.com/go-git/go-git/v6/plumbing/format/pktline"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
@@ -76,8 +77,10 @@ func (s *UploadPackServeSuite) TestUploadPackAlwaysUseSidebandWhenAvailable() {
 		StatelessRPC:  true,
 	})
 
-	expected := "0008NAK\n0009\x01PACK"
-	s.Equal(expected, buf.String()[:len(expected)])
+	s.Equal("0008NAK\n", string(buf.Next(8)))
+	_, first, err := pktline.ReadLine(buf)
+	s.Require().NoError(err)
+	s.True(bytes.HasPrefix(first, []byte("\x01PACK")))
 }
 
 func (s *UploadPackServeSuite) TestUploadPackSkipDeltaCompression() {

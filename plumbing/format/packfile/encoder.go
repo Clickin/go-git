@@ -120,6 +120,23 @@ func (e *Encoder) Encode(
 	hashes []plumbing.Hash,
 	packWindow uint,
 ) (plumbing.Hash, error) {
+	// Without delta selection no entry needs another object's contents.
+	// Stream instead of retaining the entire inflated pack in memory.
+	if packWindow == 0 && e.objectSelector == e.deltaSelector {
+		if err := e.head(len(hashes)); err != nil {
+			return plumbing.ZeroHash, err
+		}
+		for _, h := range hashes {
+			o, err := e.deltaSelector.encodedObject(h)
+			if err != nil {
+				return plumbing.ZeroHash, err
+			}
+			if err := e.entry(newObjectToPack(o)); err != nil {
+				return plumbing.ZeroHash, err
+			}
+		}
+		return e.footer()
+	}
 	objects, err := e.objectSelector.ObjectsToPack(hashes, packWindow)
 	if err != nil {
 		return plumbing.ZeroHash, err
@@ -207,7 +224,7 @@ func (e *Encoder) entry(o *ObjectToPack) (err error) {
 }
 
 func (e *Encoder) writeBaseIfDelta(o *ObjectToPack) error {
-	if o.IsDelta() && !o.Base.IsWritten() {
+	if o.IsDelta() && o.Base.Offset >= 0 && !o.Base.IsWritten() {
 		// We must write base first
 		return e.entry(o.Base)
 	}
@@ -216,43 +233,26 @@ func (e *Encoder) writeBaseIfDelta(o *ObjectToPack) error {
 }
 
 func (e *Encoder) writeDeltaHeader(o *ObjectToPack) error {
-	// Every delta in an encoded pack uses the same kind — all OFS_DELTA
-	// by default, or all REF_DELTA when useRefDeltas is set. The parser
-	// (see Parser.resolveDeltas) accepts packs that mix OFS_DELTA and
-	// REF_DELTA in a single chain, because mixed-kind packs occur in
-	// the wild (repacks across servers with differing
-	// --delta-base-offset settings, thin-pack splices, third-party
-	// tooling); the encoder deliberately doesn't introduce that
-	// complexity on the write side.
-	t := plumbing.OFSDeltaObject
-	if e.useRefDeltas {
-		t = plumbing.REFDeltaObject
-	}
+	return e.deltaHeader(o.Object.Size(), o.Base.Hash(), o.Base.Offset)
+}
 
-	if err := e.entryHead(t, o.Object.Size()); err != nil {
+// External bases have no output offset and always require REF_DELTA.
+func (e *Encoder) deltaHeader(size int64, base plumbing.Hash, offset int64) error {
+	if e.useRefDeltas || offset <= 0 {
+		if err := e.entryHead(plumbing.REFDeltaObject, size); err != nil {
+			return err
+		}
+		_, err := base.WriteTo(e.w)
 		return err
 	}
-
-	if e.useRefDeltas {
-		return e.writeRefDeltaHeader(o.Base.Hash())
+	distance := e.w.Offset() - offset
+	if distance <= 0 {
+		return fmt.Errorf("bad offset for OFS_DELTA entry: %d", distance)
 	}
-	return e.writeOfsDeltaHeader(o)
-}
-
-func (e *Encoder) writeRefDeltaHeader(base plumbing.Hash) error {
-	_, err := base.WriteTo(e.w)
-	return err
-}
-
-func (e *Encoder) writeOfsDeltaHeader(o *ObjectToPack) error {
-	// for OFS_DELTA, offset of the base is interpreted as negative offset
-	// relative to the type-byte of the header of the ofs-delta entry.
-	relativeOffset := o.Offset - o.Base.Offset
-	if relativeOffset <= 0 {
-		return fmt.Errorf("bad offset for OFS_DELTA entry: %d", relativeOffset)
+	if err := e.entryHead(plumbing.OFSDeltaObject, size); err != nil {
+		return err
 	}
-
-	return binary.WriteVariableWidthInt(e.w, relativeOffset)
+	return binary.WriteVariableWidthInt(e.w, distance)
 }
 
 func (e *Encoder) entryHead(typeNum plumbing.ObjectType, size int64) error {

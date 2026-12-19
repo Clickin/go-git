@@ -12,6 +12,9 @@ import (
 	"github.com/go-git/go-git/v6/plumbing/storer"
 )
 
+// Limit same-path hints independently of the size of the repository.
+const maxPreferredBases = 8192
+
 // objectWalk holds the state for a single Objects computation.
 type objectWalk struct {
 	s          storer.EncodedObjectStorer
@@ -29,7 +32,10 @@ type objectWalk struct {
 	seen   map[plumbing.Hash]plumbing.ObjectType
 	result []plumbing.Hash
 
-	filter Filter
+	// For thin fetches remember the matching path at the newest common tip.
+	preferred map[plumbing.Hash]plumbing.Hash
+	baseTree  plumbing.Hash
+	filter    Filter
 	// Like Git’s seen_at_depth, but absent for haves, which are never revisited.
 	seenAtDepth map[plumbing.Hash]uint64
 	// given holds the commits among the wants, which filter never omits.
@@ -189,6 +195,10 @@ func (w *objectWalk) walk() error {
 	// Fast path: no haves means we need all reachable objects.
 	if len(w.havesQueue) == 0 {
 		return w.walkFull()
+	}
+
+	if w.preferred != nil {
+		w.baseTree = w.havesQueue[0].TreeHash
 	}
 
 	// Phase 1: merge wants and haves into a single priority queue
@@ -448,6 +458,9 @@ func (w *objectWalk) collectCommit(lc *object.Commit) error {
 		return fmt.Errorf("getting tree for %s: %w", lc.Hash, err)
 	}
 
+	if !w.baseTree.IsZero() && len(w.preferred) < maxPreferredBases {
+		w.preferred[tree.Hash] = w.baseTree
+	}
 	if err := w.collectTree(tree, false, 0); err != nil {
 		return fmt.Errorf("collecting tree objects for %s: %w", lc.Hash, err)
 	}
@@ -496,6 +509,10 @@ func (w *objectWalk) collectTree(t *object.Tree, given bool, depth uint64) error
 		return nil
 	}
 
+	var base *object.Tree
+	if h, ok := w.preferred[t.Hash]; ok && len(w.preferred) < maxPreferredBases {
+		base, _ = object.GetTree(w.s, h)
+	}
 	for _, e := range t.Entries {
 		if e.Mode == filemode.Submodule {
 			continue
@@ -507,6 +524,11 @@ func (w *objectWalk) collectTree(t *object.Tree, given bool, depth uint64) error
 			}
 			if typ != plumbing.TreeObject || depth >= w.seenAtDepth[e.Hash] {
 				continue
+			}
+		}
+		if base != nil && len(w.preferred) < maxPreferredBases {
+			if old, err := base.FindEntry(e.Name); err == nil && entryType(old.Mode) == typ {
+				w.preferred[e.Hash] = old.Hash
 			}
 		}
 		if typ == plumbing.TreeObject {

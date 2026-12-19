@@ -38,11 +38,37 @@ func (f Filter) skipsTrees() bool {
 // Objects walks wants excluding haves, stopping at shallows and the
 // store's own shallow commits. It never delegates to a custom walker.
 func Objects(s storer.EncodedObjectStorer, wants, haves, shallows []plumbing.Hash, filter Filter) ([]plumbing.Hash, error) {
+	w, err := walkObjects(s, wants, haves, shallows, filter, nil)
+	if err != nil {
+		return nil, err
+	}
+	return w.result, nil
+}
+
+// ObjectsWithBases also returns the common objects marked by an unfiltered
+// walk, including the trees of edge commits. A filter omission is not proof
+// of possession, so filtered fetches must not use this optimization.
+func ObjectsWithBases(s storer.EncodedObjectStorer, wants, haves, shallows []plumbing.Hash, preferred map[plumbing.Hash]plumbing.Hash) ([]plumbing.Hash, map[plumbing.Hash]plumbing.ObjectType, error) {
+	w, err := walkObjects(s, wants, haves, shallows, Filter{}, preferred)
+	if err != nil {
+		return nil, nil, err
+	}
+	for h := range w.havesSeen {
+		w.seen[h] = plumbing.CommitObject
+	}
+	for _, h := range w.result {
+		delete(w.seen, h)
+	}
+	return w.result, w.seen, nil
+}
+
+func walkObjects(s storer.EncodedObjectStorer, wants, haves, shallows []plumbing.Hash, filter Filter, preferred map[plumbing.Hash]plumbing.Hash) (*objectWalk, error) {
 	w, err := newObjectWalk(s)
 	if err != nil {
 		return nil, err
 	}
 	w.filter = filter
+	w.preferred = preferred
 	// Only a pure depth filter can show an object on a later visit.
 	if filter.TreeDepth > 0 && !filter.OmitCommits && !filter.OmitTrees && !filter.OmitBlobs && filter.BlobLimit == 0 {
 		w.seenAtDepth = make(map[plumbing.Hash]uint64)
@@ -62,5 +88,5 @@ func Objects(s storer.EncodedObjectStorer, wants, haves, shallows []plumbing.Has
 	if err := w.walk(); err != nil {
 		return nil, err
 	}
-	return w.result, nil
+	return w, nil
 }

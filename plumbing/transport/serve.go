@@ -85,9 +85,11 @@ func AdvertiseRefs(
 		ar.Capabilities.Set(capability.PushOptions)
 		ar.Capabilities.Set(capability.Quiet)
 	} else {
-		// TODO: support include-tag
-		// TODO: support deepen
-		// TODO: support deepen-since
+		ar.Capabilities.Set(capability.IncludeTag)
+		ar.Capabilities.Set(capability.ThinPack)
+		ar.Capabilities.Set(capability.DeepenSince)
+		ar.Capabilities.Set(capability.DeepenNot)
+		ar.Capabilities.Set(capability.DeepenRelative)
 		ar.Capabilities.Set(capability.MultiACK)
 		ar.Capabilities.Set(capability.MultiACKDetailed)
 		ar.Capabilities.Set(capability.Sideband)

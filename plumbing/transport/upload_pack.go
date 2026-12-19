@@ -13,6 +13,7 @@ import (
 
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/internal/reference"
+	"github.com/go-git/go-git/v6/internal/repository"
 	"github.com/go-git/go-git/v6/internal/revwalk"
 	"github.com/go-git/go-git/v6/plumbing"
 	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
@@ -42,6 +43,12 @@ type UploadPackRequest struct {
 	// Disabling delta compression significantly improves performance for local
 	// transfers where recomputing deltas is unnecessary.
 	SkipDeltaCompression bool
+
+	// HideRefs adds transfer.hideRefs patterns after repository configuration.
+	// With hidden refs, only visible tips and reachable promised trees/blobs
+	// can be wanted. AllowFilter enables filters unless explicitly disabled.
+	HideRefs    []string
+	AllowFilter bool
 }
 
 // UploadPack is a server command that serves the upload-pack service.
@@ -60,6 +67,12 @@ func UploadPack(
 
 	if opts == nil {
 		opts = &UploadPackRequest{}
+	}
+
+	var err error
+	st, err = uploadView(ctx, st, opts)
+	if err != nil {
+		return err
 	}
 
 	if opts.AdvertiseRefs || !opts.StatelessRPC {
@@ -144,13 +157,19 @@ func UploadPack(
 			// Either form, where upstream tests data->multi_ack.
 			anyMultiAck = multiAckDetailed || caps.Supports(capability.MultiACK)
 
-			// TODO: support deepen-since, and deepen-not
-			if !upreq.Depth.DeepenSince.IsZero() || len(upreq.Depth.DeepenNot) > 0 {
-				return fmt.Errorf("unsupported depth: %+v", upreq.Depth)
+			if err := checkVisible(st, w, wants); err != nil {
+				return err
+			}
+			notTips, err := resolveDeepenNot(st, upreq.Depth.DeepenNot)
+			if err != nil {
+				return err
 			}
 			plan, err = planShallow(ctx, st, wants, shallowRequest{
 				clientShallows: upreq.Shallows,
 				depth:          upreq.Depth.Deepen,
+				since:          upreq.Depth.DeepenSince,
+				notTips:        notTips,
+				relative:       caps.Supports(capability.DeepenRelative),
 			})
 			if err != nil {
 				return fmt.Errorf("planning shallow fetch: %w", err)
@@ -302,10 +321,17 @@ func UploadPack(
 		return fmt.Errorf("closing reader: %w", err)
 	}
 
-	objs, err := plan.objects(st, wants, haves, filter)
+	objs, bases, err := plan.objects(st, wants, haves, filter, caps.Supports(capability.ThinPack))
 	if err != nil {
 		_ = w.Close()
 		return fmt.Errorf("getting objects to upload: %w", err)
+	}
+
+	if caps.Supports(capability.IncludeTag) {
+		objs, err = includeReachableTags(st, objs)
+		if err != nil {
+			return err
+		}
 	}
 
 	var (
@@ -320,19 +346,7 @@ func UploadPack(
 		useSideband = true
 	}
 
-	// TODO: Support shallow-file
-	// TODO: Support thin-pack
-	var packWindow uint
-	if opts.SkipDeltaCompression {
-		packWindow = 0
-	} else if cfg, cerr := st.Config(); cerr == nil && cfg != nil {
-		packWindow = cfg.Pack.Window
-	} else {
-		packWindow = config.DefaultPackWindow
-	}
-
-	e := packfile.NewEncoder(writer, st, false)
-	_, err = e.Encode(objs, packWindow)
+	err = writeUploadPack(ctx, writer, st, objs, bases, opts, caps.Supports(capability.OFSDelta))
 	if err != nil {
 		return fmt.Errorf("encoding packfile: %w", err)
 	}
@@ -348,6 +362,29 @@ func UploadPack(
 	}
 
 	return nil
+}
+
+func writeUploadPack(ctx context.Context, w io.Writer, st storage.Storer, objs []plumbing.Hash, bases *packfile.ThinBases, opts *UploadPackRequest, ofs bool) error {
+	var packWindow uint
+	if opts.SkipDeltaCompression {
+		packWindow = 0
+	} else if cfg, cerr := st.Config(); cerr == nil && cfg != nil {
+		packWindow = cfg.Pack.Window
+	} else {
+		packWindow = config.DefaultPackWindow
+	}
+
+	// Reference policy is already applied to the object list. Give the
+	// encoder access to the underlying packed storage, never to extra wants.
+	if v, ok := st.(*uploadStorage); ok {
+		st = v.Storer
+	}
+	b := bufio.NewWriterSize(w, sideband.MaxPackedSize64k-5)
+	e := packfile.NewEncoder(b, st, !ofs)
+	if _, err := e.EncodeWithReuse(ctx, objs, packWindow, bases); err != nil {
+		return err
+	}
+	return b.Flush()
 }
 
 func objectsToUpload(st storage.Storer, wants, haves []plumbing.Hash) ([]plumbing.Hash, error) {
@@ -704,6 +741,9 @@ func serveFetchV2(ctx context.Context, st storage.Storer, w io.WriteCloser, args
 		return true, w.Close()
 	}
 
+	if err := checkVisible(st, w, wants); err != nil {
+		return true, err
+	}
 	out := &packp.FetchOutput{}
 
 	// Negotiation (acknowledgments section), per gitprotocol-v2 "fetch":
@@ -790,7 +830,7 @@ func serveFetchV2(ctx context.Context, st storage.Storer, w io.WriteCloser, args
 		out.ShallowInfo = &packp.ShallowInfo{Shallows: plan.shallows, Unshallows: plan.unshallows}
 	}
 
-	objs, err := plan.objects(st, wants, haves, filter)
+	objs, bases, err := plan.objects(st, wants, haves, filter, args.ThinPack)
 	if err != nil {
 		_ = w.Close()
 		return true, fmt.Errorf("getting objects to upload: %w", err)
@@ -818,17 +858,7 @@ func serveFetchV2(ctx context.Context, st storage.Storer, w io.WriteCloser, args
 	// is honored by construction; there is nothing to suppress.
 	writer := sideband.NewMuxer(sideband.Sideband64k, w)
 
-	var packWindow uint
-	if opts.SkipDeltaCompression {
-		packWindow = 0
-	} else if cfg, cerr := st.Config(); cerr == nil && cfg != nil {
-		packWindow = cfg.Pack.Window
-	} else {
-		packWindow = config.DefaultPackWindow
-	}
-
-	e := packfile.NewEncoder(writer, st, false)
-	if _, err := e.Encode(objs, packWindow); err != nil {
+	if err := writeUploadPack(ctx, writer, st, objs, bases, opts, args.OFSDelta); err != nil {
 		return true, fmt.Errorf("encoding packfile: %w", err)
 	}
 
@@ -903,7 +933,11 @@ func planShallow(ctx context.Context, st storage.Storer, wants []plumbing.Hash, 
 			if serr != nil {
 				return nil, fmt.Errorf("reading shallow commits: %w", serr)
 			}
-			if len(shallows) == 0 {
+			// With hidden refs, never promote an arbitrary client shallow
+			// to a want. Fall through to unshallowedCommits, which only
+			// adds parents reachable from the validated wants.
+			view, restricted := st.(*uploadStorage)
+			if len(shallows) == 0 && (!restricted || len(view.patterns) == 0) {
 				// Upstream deepen (upload-pack.c): an infinite deepen from a
 				// complete repository unshallows every client shallow commit,
 				// reachable from the wants or not.
@@ -999,19 +1033,28 @@ func knownClientShallows(st storage.Storer, shallows []plumbing.Hash) ([]plumbin
 
 // objects returns the objects to pack for a plan, or for an unbounded fetch
 // when p is nil, without those filter omits when it is not nil.
-func (p *shallowPlan) objects(st storage.Storer, wants, haves []plumbing.Hash, filter *revwalk.Filter) ([]plumbing.Hash, error) {
+func (p *shallowPlan) objects(st storage.Storer, wants, haves []plumbing.Hash, filter *revwalk.Filter, thin bool) ([]plumbing.Hash, *packfile.ThinBases, error) {
 	var grafts []plumbing.Hash
 	if p != nil {
 		wants = slices.Concat(wants, p.extraWants)
 		grafts = p.grafts
 	}
+	if thin && filter == nil && len(haves) > 0 {
+		preferred := make(map[plumbing.Hash]plumbing.Hash)
+		objs, common, err := revwalk.ObjectsWithBases(st, wants, haves, grafts, preferred)
+		return objs, &packfile.ThinBases{Common: common, Preferred: preferred}, err
+	}
+	var objs []plumbing.Hash
+	var err error
 	switch {
 	case filter != nil:
-		return revwalk.Objects(st, wants, haves, grafts, *filter)
+		objs, err = revwalk.Objects(st, wants, haves, grafts, *filter)
 	case p == nil:
-		return objectsToUpload(st, wants, haves)
+		objs, err = objectsToUpload(st, wants, haves)
+	default:
+		objs, err = revlist.ObjectsWithShallows(st, wants, haves, grafts)
 	}
-	return revlist.ObjectsWithShallows(st, wants, haves, grafts)
+	return objs, nil, err
 }
 
 // unshallowedCommits returns the client's shallow commits that a deepen to
@@ -1081,7 +1124,7 @@ func resolveDeepenNot(st storage.Storer, refs []string) ([]plumbing.Hash, error)
 	out := make([]plumbing.Hash, 0, len(refs))
 	for _, r := range refs {
 		var h plumbing.Hash
-		if ref, err := storer.ResolveReference(st, plumbing.ReferenceName(r)); err == nil {
+		if ref, err := repository.ExpandRef(st, plumbing.ReferenceName(r)); err == nil {
 			h = ref.Hash()
 		} else if oid, ok := plumbing.FromHex(r); ok {
 			if _, err := st.EncodedObject(plumbing.AnyObject, oid); err != nil {
