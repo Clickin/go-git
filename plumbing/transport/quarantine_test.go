@@ -4,21 +4,135 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/go-git/go-billy/v6/osfs"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/cache"
+	"github.com/go-git/go-git/v6/plumbing/filemode"
 	"github.com/go-git/go-git/v6/plumbing/format/packfile"
+	"github.com/go-git/go-git/v6/plumbing/object"
+	"github.com/go-git/go-git/v6/plumbing/protocol"
 	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
+	"github.com/go-git/go-git/v6/storage"
 	"github.com/go-git/go-git/v6/storage/filesystem"
 	"github.com/go-git/go-git/v6/storage/memory"
 	"github.com/go-git/go-git/v6/utils/ioutil"
 	"github.com/stretchr/testify/require"
 )
+
+func BenchmarkReceiveConnectivity(b *testing.B) {
+	dst := memory.NewStorage()
+	var tree object.Tree
+	for i := range 1000 {
+		name := fmt.Sprintf("file%04d", i)
+		blob := &plumbing.MemoryObject{}
+		blob.SetType(plumbing.BlobObject)
+		_, err := blob.Write([]byte(name))
+		require.NoError(b, err)
+		id, err := dst.SetEncodedObject(blob)
+		require.NoError(b, err)
+		tree.Entries = append(tree.Entries, object.TreeEntry{Name: name, Mode: filemode.Regular, Hash: id})
+	}
+	src := memory.NewStorage()
+	obj := src.NewEncodedObject()
+	require.NoError(b, tree.Encode(obj))
+	id, err := src.SetEncodedObject(obj)
+	require.NoError(b, err)
+	var pack bytes.Buffer
+	_, err = packfile.NewEncoder(&pack, src, false).Encode([]plumbing.Hash{id}, 0)
+	require.NoError(b, err)
+	q := &ReceiveQuarantine{Dir: b.TempDir(), GitDir: b.TempDir(), Fsck: true}
+	st, idx, err := q.unpack(b.Context(), dst, &pack)
+	require.NoError(b, err)
+	defer st.objects.Close()
+	cmds := []*packp.Command{{Name: "refs/tags/tree", New: id}}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := q.check(st, idx, cmds); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestReceiveMaxInputSize(t *testing.T) {
+	src := memory.NewStorage()
+	id := seedObject(t, src, "payload")
+	var pack bytes.Buffer
+	_, err := packfile.NewEncoder(&pack, src, false).Encode([]plumbing.Hash{id}, 0)
+	require.NoError(t, err)
+	cmd := &packp.Command{Name: "refs/tags/new", New: id}
+	for _, quarantine := range []bool{true, false} {
+		for _, limit := range []string{"0", "1k", strconv.Itoa(pack.Len()), strconv.Itoa(pack.Len() - 1), "invalid"} {
+			t.Run(fmt.Sprintf("quarantine=%t/limit=%s", quarantine, limit), func(t *testing.T) {
+				var dst storage.Storer = memory.NewStorage()
+				opts := ReceivePackRequest{StatelessRPC: true}
+				if quarantine {
+					opts.Quarantine = &ReceiveQuarantine{Dir: t.TempDir(), GitDir: t.TempDir()}
+					disk := filesystem.NewStorage(osfs.New(opts.Quarantine.GitDir), cache.NewObjectLRUDefault())
+					defer disk.Close()
+					dst = disk
+				}
+				cfg, err := dst.Config()
+				require.NoError(t, err)
+				cfg.Raw.Section("receive").SetOption("maxInputSize", limit)
+				require.NoError(t, dst.SetConfig(cfg))
+				called := false
+				opts.Hooks.PreReceive = func(context.Context, *PreReceiveInfo) error {
+					called = true
+					return nil
+				}
+				var out bytes.Buffer
+				req := receivePackBody(t, []*packp.Command{cmd}, pack.Bytes())
+				err = ReceivePack(t.Context(), dst, req, ioutil.WriteNopCloser(&out), &opts)
+				if limit == "invalid" || limit == strconv.Itoa(pack.Len()-1) {
+					require.Error(t, err)
+					require.False(t, called)
+					if limit != "invalid" {
+						require.Contains(t, out.String(), "unpack pack exceeds maximum allowed size")
+					}
+					_, err = dst.Reference(cmd.Name)
+					require.ErrorIs(t, err, plumbing.ErrReferenceNotFound)
+					return
+				}
+				require.NoError(t, err)
+				require.True(t, called)
+				require.Contains(t, out.String(), "ok refs/tags/new")
+			})
+		}
+	}
+}
+
+func TestReceiveConfiguredHiddenRefs(t *testing.T) {
+	for _, section := range []string{"transfer", "receive"} {
+		st := storageWithConfig(t, "["+section+"]\n hideRefs = refs/private/\n")
+		id := seedObject(t, st, "private")
+		name := plumbing.ReferenceName("refs/private/hidden")
+		require.NoError(t, st.SetReference(plumbing.NewHashReference(name, id)))
+		alias := plumbing.ReferenceName("refs/heads/alias")
+		require.NoError(t, st.SetReference(plumbing.NewSymbolicReference(alias, name)))
+		var adv bytes.Buffer
+		require.NoError(t, AdvertiseRefs(t.Context(), st, &adv, ReceivePackService, false, protocol.V0))
+		require.NotContains(t, adv.String(), id.String())
+		opts := &ReceivePackRequest{StatelessRPC: true, AdvertiseRefs: true}
+		adv.Reset()
+		require.NoError(t, ReceivePack(t.Context(), st, nil, ioutil.WriteNopCloser(&adv), opts))
+		require.NotContains(t, adv.String(), id.String())
+		opts.AdvertiseRefs = false
+		for _, ref := range []plumbing.ReferenceName{name, alias} {
+			req := receivePackRequest(t, []*packp.Command{deleteCmd(ref, id)})
+			require.Error(t, ReceivePack(t.Context(), st, req, ioutil.WriteNopCloser(io.Discard), opts))
+			_, err := st.Reference(name)
+			require.NoError(t, err)
+		}
+	}
+}
 
 func TestReceiveQuarantine(t *testing.T) {
 	src := memory.NewStorage()

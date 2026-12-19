@@ -83,8 +83,8 @@ func TestUploadPackV2AdvertisementCapabilities(t *testing.T) {
 	adv := out.String()
 
 	require.Contains(t, adv, "version 2")
-	require.Contains(t, adv, "ls-refs")
-	require.Contains(t, adv, "fetch=shallow")
+	require.Contains(t, adv, "ls-refs=unborn\n")
+	require.Contains(t, adv, "fetch=shallow wait-for-done\n")
 	require.Contains(t, adv, "object-format=")
 
 	// git omits the smart-HTTP "# service=..." line for v2 even over HTTP
@@ -97,9 +97,51 @@ func TestUploadPackV2AdvertisementCapabilities(t *testing.T) {
 	// Capabilities the server does not implement must not be advertised,
 	// otherwise clients request features that are silently dropped or
 	// produce malformed responses.
-	require.NotContains(t, adv, "wait-for-done")
-	require.NotContains(t, adv, "unborn")
 	require.NotContains(t, adv, "server-option")
+}
+
+func TestUploadPackV2UnbornHead(t *testing.T) {
+	for _, tc := range []struct {
+		mode               string
+		advertise, respond bool
+	}{
+		{"advertise", true, true},
+		{"allow", false, true},
+		{"ignore", false, false},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			st := storageWithConfig(t, "[lsrefs]\n unborn = "+tc.mode+"\n")
+			require.NoError(t, st.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, "refs/heads/alias")))
+			require.NoError(t, st.SetReference(plumbing.NewSymbolicReference("refs/heads/alias", "refs/heads/trunk")))
+			var adv bytes.Buffer
+			require.NoError(t, AdvertiseCapabilities(t.Context(), st, &adv, UploadPackService))
+			require.Equal(t, tc.advertise, strings.Contains(adv.String(), "ls-refs=unborn"))
+			ls := func(args ...string) string {
+				return serveUploadPackV2Test(t, st, v2Request(t, "ls-refs", nil, args))
+			}
+			want := "0000"
+			if tc.respond {
+				want = "002funborn HEAD symref-target:refs/heads/trunk\n0000"
+			}
+			require.Equal(t, want, ls("symrefs", "unborn", "ref-prefix HEAD"))
+			require.Equal(t, "0000", ls("symrefs", "unborn", "ref-prefix refs/heads/"))
+			require.Equal(t, "0000", ls("unborn"))
+			require.Equal(t, "0000", ls("symrefs"))
+		})
+	}
+}
+
+func TestUploadPackV2WaitForDone(t *testing.T) {
+	st, tips := benchRepo(t, 2, 1)
+	h := tips[0].String()
+	fetch := func(args ...string) string {
+		return serveUploadPackV2Test(t, st, v2Request(t, "fetch", nil, args))
+	}
+	ack := "0014acknowledgments\n0031ACK " + h + "\n0000"
+	require.Equal(t, ack, fetch("wait-for-done", "have "+h))
+	require.Equal(t, ack, fetch("wait-for-done", "want "+h, "have "+h))
+	require.Equal(t, "0014acknowledgments\n0008NAK\n0000", fetch("wait-for-done", "have "+receivePackTestHash))
+	require.Contains(t, fetch("wait-for-done", "want "+h, "have "+h, "done"), "packfile\n")
 }
 
 func TestUploadPackV2LsRefsPeeledInline(t *testing.T) {

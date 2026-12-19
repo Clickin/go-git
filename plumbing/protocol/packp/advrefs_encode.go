@@ -63,7 +63,14 @@ func (a *AdvRefs) Encode(w io.Writer) error {
 		}
 	}
 
-	// Sort non-peeled refs (excluding HEAD which was already written)
+	// Without HEAD the capability line itself may advertise a tag.
+	if hash, ok := peeled[firstName]; ok && firstName != "" {
+		if _, err := pktline.Writef(w, "%s %s^{}\n", hash, firstName); err != nil {
+			return err
+		}
+	}
+
+	// Sort non-peeled refs (excluding the first ref already written).
 	sorted := make([]*plumbing.Reference, 0, len(a.References))
 	for _, ref := range a.References {
 		if ref.Name().IsPeeled() || ref.Name().String() == firstName {

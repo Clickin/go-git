@@ -145,9 +145,9 @@ func TestFilterAdvertisedOnlyWhenAllowed(t *testing.T) {
 		var v2 bytes.Buffer
 		require.NoError(t, AdvertiseCapabilities(context.Background(), st, &v2, UploadPackService))
 		if allowed {
-			require.Contains(t, v2.String(), "fetch=shallow filter\n")
+			require.Contains(t, v2.String(), "fetch=shallow wait-for-done filter\n")
 		} else {
-			require.Contains(t, v2.String(), "fetch=shallow\n")
+			require.Contains(t, v2.String(), "fetch=shallow wait-for-done\n")
 		}
 	}
 }

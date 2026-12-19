@@ -378,6 +378,23 @@ func TestAdvertisementsSkipFilesystemSymlinkLoops(t *testing.T) {
 	}
 }
 
+func TestAdvertiseNestedTags(t *testing.T) {
+	st := memory.NewStorage()
+	commit := storeEmptyCommit(t, st)
+	inner := tagObject(t, st, commit, plumbing.CommitObject)
+	outer := tagObject(t, st, inner, plumbing.TagObject)
+	for _, name := range []plumbing.ReferenceName{"refs/tags/outer", "refs/other/outer"} {
+		require.NoError(t, st.SetReference(plumbing.NewHashReference(name, outer)))
+	}
+	for _, version := range []protocol.Version{protocol.V0, protocol.V1} {
+		var adv bytes.Buffer
+		require.NoError(t, AdvertiseRefs(t.Context(), st, &adv, UploadPackService, false, version))
+		require.Contains(t, adv.String(), commit.String()+" refs/tags/outer^{}")
+		require.Contains(t, adv.String(), commit.String()+" refs/other/outer^{}")
+		require.NotContains(t, adv.String(), inner.String())
+	}
+}
+
 func TestAdvertiseRefsObjectFormat(t *testing.T) {
 	t.Parallel()
 

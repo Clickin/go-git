@@ -13,6 +13,7 @@ import (
 	"github.com/go-git/go-git/v6/plumbing/format/idxfile"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
+	"github.com/go-git/go-git/v6/plumbing/storer"
 	"github.com/go-git/go-git/v6/storage"
 )
 
@@ -107,9 +108,22 @@ func (q *ReceiveQuarantine) check(st *incomingStorage, idx *idxfile.MemoryIndex,
 		link := todo[len(todo)-1]
 		todo = todo[:len(todo)-1]
 		kind, ok := seen[link.id]
+		var incoming bool
 		if !ok {
 			var err error
-			kind, err = st.EncodedObjectType(link.id)
+			if idx != nil {
+				incoming, err = idx.Contains(link.id)
+				if err != nil {
+					return err
+				}
+			}
+			// The quarantine contains only the completed pack. An unchanged
+			// file needs no loose-object or alternate probes there.
+			src := st.Storer
+			if incoming {
+				src = st.objects
+			}
+			kind, err = storer.EncodedObjectType(src, link.id)
 			if err != nil {
 				return ErrMissingObject
 			}
@@ -122,13 +136,7 @@ func (q *ReceiveQuarantine) check(st *incomingStorage, idx *idxfile.MemoryIndex,
 			continue
 		}
 		var err error
-		strict := false
-		if q.Fsck && idx != nil {
-			strict, err = idx.Contains(link.id)
-			if err != nil {
-				return err
-			}
-		}
+		strict := q.Fsck && incoming
 		if published[link.id] && !strict {
 			continue
 		}

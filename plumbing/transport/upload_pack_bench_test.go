@@ -143,6 +143,29 @@ func BenchmarkUploadPackWants16(b *testing.B)  { benchmarkUploadPack(b, 300, 16)
 func BenchmarkUploadPackWants64(b *testing.B)  { benchmarkUploadPack(b, 300, 64) }
 func BenchmarkUploadPackWants256(b *testing.B) { benchmarkUploadPack(b, 300, 256) }
 
+func BenchmarkUploadPackLazyBlob(b *testing.B) {
+	st, tips := benchRepo(b, 3000, 1)
+	c, err := object.GetCommit(st, tips[0])
+	if err != nil {
+		b.Fatal(err)
+	}
+	tree, err := c.Tree()
+	if err != nil {
+		b.Fatal(err)
+	}
+	opts := &UploadPackRequest{GitProtocol: "version=2", StatelessRPC: true, HideRefs: []string{"refs/yona/"}, AllowFilter: true}
+	req, err := io.ReadAll(v2Request(b, "fetch", nil, []string{"want " + tree.Entries[0].Hash.String(), "done"}))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := UploadPack(b.Context(), st, io.NopCloser(bytes.NewReader(req)), ioutil.WriteNopCloser(io.Discard), opts); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func benchmarkUploadPackHaveNearTip(b *testing.B, commits int) {
 	st, wants := benchRepo(b, commits, 1)
 	tip, err := object.GetCommit(st, wants[0])

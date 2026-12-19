@@ -23,6 +23,16 @@ func TestFetchArgsEncode(t *testing.T) {
 		require.Error(t, req.Encode(&buf))
 	})
 
+	t.Run("negotiate only", func(t *testing.T) {
+		req := &FetchArgs{WaitForDone: true, Haves: []plumbing.Hash{plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5")}}
+		var buf bytes.Buffer
+		require.NoError(t, req.Encode(&buf))
+		require.NoError(t, pktline.WriteFlush(&buf))
+		var got FetchArgs
+		require.NoError(t, got.Decode(&buf))
+		require.Equal(t, *req, got)
+	})
+
 	t.Run("wants only", func(t *testing.T) {
 		t.Parallel()
 		req := &FetchArgs{

@@ -31,6 +31,8 @@ type objectWalk struct {
 	// Objects filter omits are seen too, but not in result.
 	seen   map[plumbing.Hash]plumbing.ObjectType
 	result []plumbing.Hash
+	// A reachability query consumes matches instead of collecting the pack.
+	pending map[plumbing.Hash]plumbing.ObjectType
 
 	// For thin fetches remember the matching path at the newest common tip.
 	preferred map[plumbing.Hash]plumbing.Hash
@@ -76,10 +78,21 @@ func shallowSet(s storer.EncodedObjectStorer) (map[plumbing.Hash]struct{}, error
 	return set, nil
 }
 
+func (w *objectWalk) record(h plumbing.Hash) {
+	if w.pending == nil {
+		w.result = append(w.result, h)
+	} else if want, ok := w.pending[h]; ok && want == w.seen[h] {
+		delete(w.pending, h)
+	}
+}
+
 // seedWants resolves each want hash and enqueues commits for walking.
 // Non-commit objects (blobs, trees, tags) are added directly to the result.
 func (w *objectWalk) seedWants(wants []plumbing.Hash) error {
 	for i := 0; i < len(wants); i++ {
+		if w.pending != nil && len(w.pending) == 0 {
+			return nil
+		}
 		h := wants[i]
 		if _, ok := w.wantsSeen[h]; ok {
 			continue
@@ -110,7 +123,7 @@ func (w *objectWalk) seedWants(wants []plumbing.Hash) error {
 				return fmt.Errorf("decoding tag %s: %w", h, err)
 			}
 			w.seen[tag.Hash] = plumbing.TagObject
-			w.result = append(w.result, tag.Hash)
+			w.record(tag.Hash)
 			wants = append(wants, tag.Target)
 		case plumbing.TreeObject:
 			t, err := object.GetTree(w.s, h)
@@ -122,7 +135,7 @@ func (w *objectWalk) seedWants(wants []plumbing.Hash) error {
 			}
 		case plumbing.BlobObject:
 			w.seen[h] = plumbing.BlobObject
-			w.result = append(w.result, h)
+			w.record(h)
 		default:
 			return fmt.Errorf("unsupported object type %s for %s", o.Type(), h)
 		}
@@ -419,6 +432,9 @@ func (w *objectWalk) walkFull() error {
 		if err := w.collectCommit(lc); err != nil {
 			return err
 		}
+		if w.pending != nil && len(w.pending) == 0 {
+			return nil
+		}
 
 		if _, ok := w.shallows[lc.Hash]; ok {
 			continue
@@ -445,11 +461,11 @@ func (w *objectWalk) collectCommit(lc *object.Commit) error {
 	if _, ok := w.seen[lc.Hash]; !ok {
 		w.seen[lc.Hash] = plumbing.CommitObject
 		if _, given := w.given[lc.Hash]; !w.filter.OmitCommits || given {
-			w.result = append(w.result, lc.Hash)
+			w.record(lc.Hash)
 		}
 	}
 
-	if w.filter.skipsTrees() {
+	if w.filter.skipsTrees() || w.pending != nil && len(w.pending) == 0 {
 		return nil
 	}
 
@@ -491,7 +507,7 @@ func (w *objectWalk) collectTree(t *object.Tree, given bool, depth uint64) error
 	} else {
 		w.seen[t.Hash] = plumbing.TreeObject
 		if given || !w.filter.OmitTrees {
-			w.result = append(w.result, t.Hash)
+			w.record(t.Hash)
 		}
 	}
 	if w.seenAtDepth != nil {
@@ -514,6 +530,9 @@ func (w *objectWalk) collectTree(t *object.Tree, given bool, depth uint64) error
 		base, _ = object.GetTree(w.s, h)
 	}
 	for _, e := range t.Entries {
+		if w.pending != nil && len(w.pending) == 0 {
+			return nil
+		}
 		if e.Mode == filemode.Submodule {
 			continue
 		}
@@ -553,7 +572,7 @@ func (w *objectWalk) collectTree(t *object.Tree, given bool, depth uint64) error
 			return err
 		}
 		if show {
-			w.result = append(w.result, e.Hash)
+			w.record(e.Hash)
 		}
 	}
 	return nil

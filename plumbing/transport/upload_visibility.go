@@ -2,14 +2,16 @@ package transport
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 
+	"github.com/go-git/go-git/v6/internal/revwalk"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/format/pktline"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
-	"github.com/go-git/go-git/v6/plumbing/revlist"
 	"github.com/go-git/go-git/v6/plumbing/storer"
 	"github.com/go-git/go-git/v6/storage"
 )
@@ -18,10 +20,11 @@ import (
 // hideRefs. The same view feeds ls-refs, include-tag and deepen-not.
 type uploadStorage struct {
 	storage.Storer
-	ctx         context.Context
-	patterns    []string
-	allowFilter bool
-	receiveThin bool
+	ctx            context.Context
+	patterns       []string
+	allowFilter    bool
+	allowReachable bool
+	receiveThin    bool
 }
 
 func uploadView(ctx context.Context, st storage.Storer, opts *UploadPackRequest) (storage.Storer, error) {
@@ -29,19 +32,55 @@ func uploadView(ctx context.Context, st storage.Storer, opts *UploadPackRequest)
 	if err != nil {
 		return nil, err
 	}
-	var patterns []string
+	if cfg == nil {
+		return nil, errors.New("missing config")
+	}
+	view := &uploadStorage{Storer: st, ctx: ctx, allowFilter: opts.AllowFilter}
 	if cfg.Raw != nil {
 		for _, sec := range cfg.Raw.Sections {
 			if sec.IsName("transfer") || sec.IsName("uploadpack") {
-				patterns = append(patterns, sec.OptionAll("hideRefs")...)
+				view.patterns = append(view.patterns, sec.OptionAll("hideRefs")...)
+			}
+			if sec.IsName("uploadpack") && sec.HasOption("allowReachableSHA1InWant") {
+				view.allowReachable, err = parseGitBool("uploadpack.allowReachableSHA1InWant", sec.Option("allowReachableSHA1InWant"))
+				if err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
-	patterns = append(patterns, opts.HideRefs...)
-	if len(patterns) == 0 && !opts.AllowFilter {
+	view.patterns = append(view.patterns, opts.HideRefs...)
+	if len(view.patterns) == 0 && !view.allowFilter && !view.allowReachable {
 		return st, nil
 	}
-	return &uploadStorage{Storer: st, ctx: ctx, patterns: patterns, allowFilter: opts.AllowFilter}, nil
+	return view, nil
+}
+
+func receiveView(ctx context.Context, st storage.Storer, opts *ReceivePackRequest) (*uploadStorage, int64, error) {
+	cfg, err := st.Config()
+	if err != nil {
+		return nil, 0, err
+	}
+	if cfg == nil {
+		return nil, 0, errors.New("missing config")
+	}
+	view := &uploadStorage{Storer: st, ctx: ctx, receiveThin: opts.Quarantine != nil}
+	var maxInput uint64
+	if cfg.Raw != nil {
+		for _, sec := range cfg.Raw.Sections {
+			if sec.IsName("transfer") || sec.IsName("receive") {
+				view.patterns = append(view.patterns, sec.OptionAll("hideRefs")...)
+			}
+			if sec.IsName("receive") && sec.HasOption("maxInputSize") {
+				maxInput, err = parseGitUlong("receive.maxInputSize", sec.Option("maxInputSize"))
+				if err != nil {
+					return nil, 0, err
+				}
+			}
+		}
+	}
+	view.patterns = append(view.patterns, opts.HideRefs...)
+	return view, int64(min(maxInput, math.MaxInt64)), nil
 }
 
 func (s *uploadStorage) visible(name plumbing.ReferenceName) bool {
@@ -86,7 +125,7 @@ func (s *uploadStorage) EncodedObjectType(h plumbing.Hash) (plumbing.ObjectType,
 
 func checkVisible(st storage.Storer, w io.Writer, wants []plumbing.Hash) error {
 	s, ok := st.(*uploadStorage)
-	if !ok || len(s.patterns) == 0 {
+	if !ok || len(wants) == 0 || len(s.patterns) == 0 && !s.allowReachable {
 		return nil
 	}
 	var adv packp.AdvRefs
@@ -101,38 +140,35 @@ func checkVisible(st storage.Storer, w io.Writer, wants []plumbing.Hash) error {
 			roots = append(roots, r.Hash())
 		}
 	}
-	// Only lazy partial-clone requests need a reachability walk. Never
-	// trust client-supplied haves as roots, even with filter enabled.
-	var pending map[plumbing.Hash]bool
+	// Only visible refs can establish reachability, never client haves.
+	var pending map[plumbing.Hash]plumbing.ObjectType
 	for _, h := range wants {
-		if tips[h] {
+		if _, checked := pending[h]; checked || tips[h] {
 			continue
 		}
 		if pending == nil {
-			policy, err := loadFilterPolicy(st)
-			if err != nil {
-				return err
+			if !s.allowReachable {
+				policy, err := loadFilterPolicy(st)
+				if err != nil {
+					return err
+				}
+				if !policy.allow {
+					return refuseWant(w, h)
+				}
 			}
-			if !policy.allow {
-				return refuseWant(w, h)
-			}
-			pending = make(map[plumbing.Hash]bool)
+			pending = make(map[plumbing.Hash]plumbing.ObjectType)
 		}
 		typ, err := s.EncodedObjectType(h)
-		if err != nil || typ != plumbing.TreeObject && typ != plumbing.BlobObject {
+		if err != nil || !s.allowReachable && typ != plumbing.TreeObject && typ != plumbing.BlobObject {
 			return refuseWant(w, h)
 		}
-		pending[h] = true
+		pending[h] = typ
 	}
 	if len(pending) == 0 {
 		return nil
 	}
-	objects, err := revlist.Objects(st, roots, nil)
-	if err != nil {
+	if err := revwalk.RemoveReachable(st, roots, pending); err != nil {
 		return err
-	}
-	for _, id := range objects {
-		delete(pending, id)
 	}
 	for h := range pending {
 		return refuseWant(w, h)

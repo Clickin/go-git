@@ -141,20 +141,9 @@ func ReceivePack(
 		opts = &ReceivePackRequest{}
 	}
 
-	view := &uploadStorage{Storer: st, ctx: ctx, receiveThin: opts.Quarantine != nil}
-	if opts.Quarantine != nil || len(opts.HideRefs) > 0 {
-		cfg, err := st.Config()
-		if err != nil {
-			return err
-		}
-		if cfg.Raw != nil {
-			for _, sec := range cfg.Raw.Sections {
-				if sec.IsName("transfer") || sec.IsName("receive") {
-					view.patterns = append(view.patterns, sec.OptionAll("hideRefs")...)
-				}
-			}
-		}
-		view.patterns = append(view.patterns, opts.HideRefs...)
+	view, maxInput, err := receiveView(ctx, st, opts)
+	if err != nil {
+		return err
 	}
 	if opts.AdvertiseRefs || !opts.StatelessRPC {
 		v := ProtocolVersion(opts.GitProtocol)
@@ -233,24 +222,34 @@ func ReceivePack(
 		}
 	}
 
-	// Receive the packfile
+	// The limit covers the wire pack, not command lines, push options or
+	// bases appended locally when completing a thin pack.
+	var pack io.Reader
+	var limited *io.LimitedReader
+	if needPackfile {
+		pack = rd
+		if maxInput > 0 {
+			limited = &io.LimitedReader{R: rd, N: maxInput}
+			pack = limited
+		}
+	}
 	var unpackErr error
 	original := st
 	if q := opts.Quarantine; q != nil {
-		var pack io.Reader
-		if needPackfile {
-			pack = rd
-		}
 		incoming, idx, e := q.unpack(ctx, st, pack)
 		if e != nil {
 			unpackErr = errors.New("invalid pack")
 		} else {
 			defer incoming.objects.Close()
 			st = incoming
+			limited = nil
 			unpackErr = q.check(incoming, idx, updreq.Commands)
 		}
 	} else if needPackfile {
-		unpackErr = packfile.UpdateObjectStorage(st, rd)
+		unpackErr = packfile.UpdateObjectStorage(st, pack)
+	}
+	if unpackErr != nil && limited != nil && limited.N == 0 {
+		unpackErr = errors.New("pack exceeds maximum allowed size")
 	}
 
 	// Done with the request, now close the reader
@@ -404,7 +403,7 @@ func ReceivePack(
 			return err
 		}
 	}
-	updateReferences(st, updreq, cmdStatus, &firstErr)
+	updateReferences(st, view, updreq, cmdStatus, &firstErr)
 	if q := opts.Quarantine; q != nil {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(err, q.Recover(original))
@@ -608,7 +607,7 @@ func checkRefname(ref plumbing.ReferenceName) error {
 	return nil
 }
 
-func updateReferences(st storage.Storer, req *packp.UpdateRequests, cmdStatus map[plumbing.ReferenceName]error, firstErr *error) {
+func updateReferences(st storage.Storer, view *uploadStorage, req *packp.UpdateRequests, cmdStatus map[plumbing.ReferenceName]error, firstErr *error) {
 	atomic := req.Capabilities.Supports(capability.Atomic)
 	type change struct{ old, next *plumbing.Reference }
 	var pending []change
@@ -643,7 +642,7 @@ func updateReferences(st storage.Storer, req *packp.UpdateRequests, cmdStatus ma
 			// target is missing. A create must not overwrite that alias.
 			current, err = st.Reference(cmd.Name)
 		} else {
-			current, err = storer.ResolveReference(st, cmd.Name)
+			current, err = storer.ResolveReference(view, cmd.Name)
 		}
 		exists := err == nil
 		if err != nil && !errors.Is(err, plumbing.ErrReferenceNotFound) {

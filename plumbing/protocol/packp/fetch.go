@@ -113,8 +113,8 @@ type FetchArgs struct {
 
 	// Filter specifies a partial clone filter.
 	Filter Filter
-	// WaitForDone indicates that the client will wait for the server to send a
-	// done acknowledgment before sending additional want/have lines.
+	// WaitForDone requests acknowledgments without ready during negotiation.
+	// A negotiate-only round can supply haves without any wants.
 	WaitForDone bool
 }
 
@@ -126,7 +126,7 @@ type FetchArgs struct {
 // The caller is responsible for writing the delim-pkt before and
 // the flush-pkt after these arguments.
 func (r *FetchArgs) Encode(w io.Writer) error {
-	if len(r.Wants) == 0 {
+	if len(r.Wants) == 0 && (!r.WaitForDone || len(r.Haves) == 0) {
 		return fmt.Errorf("empty wants provided")
 	}
 

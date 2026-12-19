@@ -45,6 +45,20 @@ func Objects(s storer.EncodedObjectStorer, wants, haves, shallows []plumbing.Has
 	return w.result, nil
 }
 
+// RemoveReachable removes objects reachable from roots from pending. Stop as
+// soon as all matches are found, respecting shallow boundaries and gitlinks.
+func RemoveReachable(s storer.EncodedObjectStorer, roots []plumbing.Hash, pending map[plumbing.Hash]plumbing.ObjectType) error {
+	w, err := newObjectWalk(s)
+	if err != nil {
+		return err
+	}
+	w.pending = pending
+	if err := w.seedWants(roots); err != nil || len(pending) == 0 {
+		return err
+	}
+	return w.walkFull()
+}
+
 // ObjectsWithBases also returns the common objects marked by an unfiltered
 // walk, including the trees of edge commits. A filter omission is not proof
 // of possession, so filtered fetches must not use this optimization.

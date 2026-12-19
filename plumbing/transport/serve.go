@@ -11,7 +11,6 @@ import (
 	"github.com/go-git/go-git/v6/internal/reference"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/format/config"
-	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/plumbing/protocol"
 	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
@@ -50,15 +49,27 @@ var ErrMissingObject = errors.New("missing necessary objects")
 // the "# service=..." smart-reply line for the v2 request (http-backend.c
 // get_info_refs). Both behaviours are reproduced below.
 func AdvertiseRefs(
-	_ context.Context,
+	ctx context.Context,
 	st storage.Storer,
 	w io.Writer,
 	service string,
 	smart bool,
 	version protocol.Version,
 ) error {
-	return advertiseRefs(st, w, service, smart, version, nil)
+	var view *uploadStorage
+	var err error
+	switch service {
+	case UploadPackService:
+		st, err = uploadView(ctx, st, &UploadPackRequest{})
+	case ReceivePackService:
+		view, _, err = receiveView(ctx, st, &ReceivePackRequest{})
+	}
+	if err != nil {
+		return err
+	}
+	return advertiseRefs(st, w, service, smart, version, view)
 }
+
 func advertiseRefs(st storage.Storer, w io.Writer, service string, smart bool, version protocol.Version, view *uploadStorage) error {
 	switch service {
 	case UploadPackService, ReceivePackService:
@@ -90,6 +101,9 @@ func advertiseRefs(st storage.Storer, w io.Writer, service string, smart bool, v
 		ar.Capabilities.Set(capability.PushOptions)
 		ar.Capabilities.Set(capability.Quiet)
 	} else {
+		if s, ok := st.(*uploadStorage); ok && s.allowReachable {
+			ar.Capabilities.Set(capability.AllowReachableSHA1InWant)
+		}
 		ar.Capabilities.Set(capability.IncludeTag)
 		ar.Capabilities.Set(capability.ThinPack)
 		ar.Capabilities.Set(capability.DeepenSince)
@@ -211,11 +225,9 @@ func AdvertiseCapabilities(_ context.Context, st storage.Storer, w io.Writer, se
 // is advertised, as upstream does, when uploadpack.allowFilter is set.
 //
 // TODO: advertise these once implemented:
-//   - ls-refs=unborn       report an unborn HEAD on an empty repository
 //   - fetch=ref-in-want    want-ref negotiation
 //   - fetch=sideband-all   sideband for the entire response, not just the packfile
 //   - fetch=packfile-uris  offload pack data to out-of-band URIs
-//   - fetch=wait-for-done  negotiate-only fetch (git fetch --negotiate-only)
 //   - server-option        process client "server-option" lines
 //   - object-info          object size/type queries without a fetch
 func serverV2Capabilities(st storage.Storer) (capability.List, error) {
@@ -224,15 +236,44 @@ func serverV2Capabilities(st storage.Storer) (capability.List, error) {
 	if err != nil {
 		return caps, err
 	}
-	fetch := "shallow"
+	unborn, err := lsRefsUnborn(st)
+	if err != nil {
+		return caps, err
+	}
+	fetch := "shallow wait-for-done"
 	if policy.allow {
 		fetch += " filter"
 	}
 	caps.Set(capability.Agent, capability.DefaultAgent())
-	caps.Set(capability.LsRefs)
+	if unborn == "advertise" {
+		caps.Set(capability.LsRefs, "unborn")
+	} else {
+		caps.Set(capability.LsRefs)
+	}
 	caps.Set(capability.FetchCmd, fetch)
 	caps.Set(capability.ObjectFormat, objectFormat(st).String())
 	return caps, nil
+}
+
+func lsRefsUnborn(st storage.Storer) (string, error) {
+	cfg, err := st.Config()
+	if err != nil {
+		return "", err
+	}
+	if cfg.Raw == nil || !cfg.Raw.HasSection("lsrefs") {
+		return "advertise", nil
+	}
+	sec := cfg.Raw.Section("lsrefs")
+	if !sec.HasOption("unborn") {
+		return "advertise", nil
+	}
+	mode := sec.Option("unborn")
+	switch mode {
+	case "advertise", "allow", "ignore":
+		return mode, nil
+	default:
+		return "", fmt.Errorf("invalid value for lsrefs.unborn: %q", mode)
+	}
 }
 
 // objectFormat returns the repository's object format for an advertisement,
@@ -298,6 +339,30 @@ func advertisable(name plumbing.ReferenceName) bool {
 	return name.IsUnderRefs() && name.Validate() == nil
 }
 
+// Unlike ResolveReference, keep the terminal name for an unborn HEAD.
+// A hidden or invalid target is not an unborn branch.
+func resolveAdvertisedRef(st storage.Storer, name plumbing.ReferenceName) (*plumbing.Reference, plumbing.ReferenceName, error) {
+	for depth := 0; ; depth++ {
+		ref, err := st.Reference(name)
+		if err != nil || ref == nil {
+			if err == nil {
+				err = plumbing.ErrReferenceNotFound
+			}
+			if view, ok := st.(*uploadStorage); ok && !view.visible(name) {
+				name = ""
+			}
+			return nil, name, err
+		}
+		if ref.Type() != plumbing.SymbolicReference {
+			return ref, ref.Name(), nil
+		}
+		if depth > storer.MaxResolveRecursion {
+			return nil, "", storer.ErrMaxResolveRecursion
+		}
+		name = ref.Target()
+	}
+}
+
 func addReferences(st storage.Storer, ar *packp.AdvRefs, addHead bool) error {
 	iter, err := st.IterReferences()
 	if err != nil {
@@ -315,7 +380,7 @@ func addReferences(st storage.Storer, ar *packp.AdvRefs, addHead bool) error {
 			return nil
 		}
 		if r.Type() == plumbing.SymbolicReference {
-			ref, err := storer.ResolveReference(st, r.Target())
+			ref, _, err := resolveAdvertisedRef(st, r.Target())
 			// Missing, rejected and cyclic referents cost this one entry.
 			// Other errors still propagate: an unavailable store must not
 			// turn into a successful but incomplete advertisement.
@@ -354,10 +419,11 @@ func addReferences(st storage.Storer, ar *packp.AdvRefs, addHead bool) error {
 			return nil
 		}
 		ar.References = append(ar.References, plumbing.NewHashReference(name, hash))
-		if addHead && r.Name().IsTag() {
-			if tag, err := object.GetTag(st, hash); err == nil {
+		// Branches point to commits. Other namespaces can hold tag chains.
+		if addHead && !name.IsBranch() {
+			if peeled, ok := peelToNonTag(st, hash); ok {
 				ar.References = append(ar.References, plumbing.NewHashReference(
-					plumbing.ReferenceName(name.String()+"^{}"), tag.Target,
+					plumbing.ReferenceName(name.String()+"^{}"), peeled,
 				))
 			}
 		}

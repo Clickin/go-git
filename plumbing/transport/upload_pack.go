@@ -45,8 +45,10 @@ type UploadPackRequest struct {
 	SkipDeltaCompression bool
 
 	// HideRefs adds transfer.hideRefs patterns after repository configuration.
-	// With hidden refs, only visible tips and reachable promised trees/blobs
-	// can be wanted. AllowFilter enables filters unless explicitly disabled.
+	// With hidden refs, wants are limited to visible tips and reachable
+	// promised trees/blobs unless uploadpack.allowReachableSHA1InWant
+	// permits other objects reachable from visible tips.
+	// AllowFilter enables filters unless explicitly disabled.
 	HideRefs    []string
 	AllowFilter bool
 }
@@ -89,7 +91,7 @@ func UploadPack(
 			if err := AdvertiseCapabilities(ctx, st, w, UploadPackService); err != nil {
 				return fmt.Errorf("advertising v2 capabilities: %w", err)
 			}
-		} else if err := AdvertiseRefs(ctx, st, w, UploadPackService, opts.StatelessRPC, v); err != nil {
+		} else if err := advertiseRefs(st, w, UploadPackService, opts.StatelessRPC, v, nil); err != nil {
 			return fmt.Errorf("advertising references: %w", err)
 		}
 	}
@@ -612,7 +614,7 @@ func serveLsRefsV2(_ context.Context, st storage.Storer, w io.Writer, args *pack
 	for _, r := range refs {
 		if r.Name() == plumbing.HEAD {
 			if len(prefixes) == 0 || refMatchesAnyPrefix(r.Name().String(), prefixes) {
-				if err := writeV2Ref(w, st, r, args.Symrefs, args.Peel); err != nil {
+				if err := writeV2Ref(w, st, r, args); err != nil {
 					return err
 				}
 			}
@@ -627,7 +629,7 @@ func serveLsRefsV2(_ context.Context, st storage.Storer, w io.Writer, args *pack
 		if len(prefixes) > 0 && !refMatchesAnyPrefix(r.Name().String(), prefixes) {
 			continue
 		}
-		if err := writeV2Ref(w, st, r, args.Symrefs, args.Peel); err != nil {
+		if err := writeV2Ref(w, st, r, args); err != nil {
 			return err
 		}
 	}
@@ -646,11 +648,20 @@ func refMatchesAnyPrefix(name string, prefixes []string) bool {
 
 // writeV2Ref writes an ls-refs response with the requested reference attributes.
 // See https://github.com/git/git/blob/1630431f326e15fcde608827b5ff38422528eb59/ls-refs.c#L91-L117.
-func writeV2Ref(w io.Writer, st storage.Storer, r *plumbing.Reference, symrefs, peel bool) error {
+func writeV2Ref(w io.Writer, st storage.Storer, r *plumbing.Reference, args *packp.LsRefsArgs) error {
 	var hash plumbing.Hash
 	var target string
 	if r.Type() == plumbing.SymbolicReference {
-		ref, err := storer.ResolveReference(st, r.Target())
+		ref, name, err := resolveAdvertisedRef(st, r.Target())
+		if errors.Is(err, plumbing.ErrReferenceNotFound) && r.Name() == plumbing.HEAD &&
+			args.Unborn && args.Symrefs && name.IsUnderRefs() && advertisable(name) {
+			mode, err := lsRefsUnborn(st)
+			if err != nil || mode == "ignore" {
+				return err
+			}
+			_, err = pktline.Writef(w, "unborn HEAD symref-target:%s\n", name)
+			return err
+		}
 		if reference.IsUnresolvableForAdvertisement(err) {
 			return nil
 		}
@@ -672,10 +683,10 @@ func writeV2Ref(w io.Writer, st storage.Storer, r *plumbing.Reference, symrefs, 
 	// (symref-target first, matching upstream's send_ref ordering), not
 	// separate lines as in the v0/v1 advertisement format.
 	line := fmt.Sprintf("%s %s", hash, r.Name())
-	if symrefs && target != "" && advertisable(plumbing.ReferenceName(target)) {
+	if args.Symrefs && target != "" && advertisable(plumbing.ReferenceName(target)) {
 		line += " symref-target:" + target
 	}
-	if peel {
+	if args.Peel {
 		// Peel any ref whose object is (a chain of) annotated tags, not just
 		// refs/tags/*, and resolve all the way to the underlying non-tag object
 		// — matching upstream's reference_get_peeled_oid (ls-refs.c). Lightweight
@@ -695,19 +706,23 @@ func writeV2Ref(w io.Writer, st storage.Storer, r *plumbing.Reference, symrefs, 
 // hash and true when h points at one or more tag objects; false when h is not a
 // tag (a lightweight tag, branch, etc.) so no "peeled" attribute is emitted.
 func peelToNonTag(st storage.Storer, h plumbing.Hash) (plumbing.Hash, bool) {
-	tag, err := object.GetTag(st, h)
-	if err != nil {
-		return plumbing.ZeroHash, false
-	}
+	// Most refs point at commits. A type lookup avoids inflating them
+	// or a large blob just to find out it is not a tag.
+	seen := make(map[plumbing.Hash]bool)
 	for {
-		next := tag.Target
-		inner, err := object.GetTag(st, next)
-		if err != nil {
-			// next is a non-tag object (or missing); return it as the peeled
-			// value, as upstream's peel does.
-			return next, true
+		typ, err := storer.EncodedObjectType(st, h)
+		if err != nil || typ != plumbing.TagObject {
+			return h, len(seen) > 0
 		}
-		tag = inner
+		if seen[h] {
+			return plumbing.ZeroHash, false
+		}
+		tag, err := object.GetTag(st, h)
+		if err != nil {
+			return h, len(seen) > 0
+		}
+		seen[h] = true
+		h = tag.Target
 	}
 }
 
@@ -734,10 +749,8 @@ func serveFetchV2(ctx context.Context, st storage.Storer, w io.WriteCloser, args
 		return true, refuseFilter(w, err)
 	}
 
-	// No 'want' lines: the client guessed it didn't want anything. Upstream
-	// emits no response at all here (upload-pack.c, UPLOAD_DONE), so write
-	// nothing and just close the stream, no stray flush packet.
-	if len(wants) == 0 {
+	// git fetch --negotiate-only sends wait-for-done and haves without wants.
+	if len(wants) == 0 && !args.WaitForDone {
 		return true, w.Close()
 	}
 
@@ -786,10 +799,13 @@ func serveFetchV2(ctx context.Context, st storage.Storer, w io.WriteCloser, args
 		// ready (including no common object at all, which encodes as NAK), the
 		// acknowledgments section stands alone and the client refines its haves
 		// in the next request.
-		ready, err := common.okToGiveUp(ctx)
-		if err != nil {
-			_ = w.Close()
-			return true, fmt.Errorf("checking negotiation: %w", err)
+		var ready bool
+		if !args.WaitForDone {
+			ready, err = common.okToGiveUp(ctx)
+			if err != nil {
+				_ = w.Close()
+				return true, fmt.Errorf("checking negotiation: %w", err)
+			}
 		}
 		if !ready {
 			if err := out.Encode(w); err != nil {
@@ -1228,11 +1244,6 @@ func getShallowCommitsByRevList(ctx context.Context, st storage.Storer, heads []
 // object and every tag object along the chain, mirroring upstream pack-objects
 // --include-tag. Lightweight tags have no tag object and are skipped.
 func includeReachableTags(st storage.Storer, objs []plumbing.Hash) ([]plumbing.Hash, error) {
-	have := make(map[plumbing.Hash]struct{}, len(objs))
-	for _, h := range objs {
-		have[h] = struct{}{}
-	}
-
 	iter, err := st.IterReferences()
 	if err != nil {
 		return objs, err
@@ -1240,9 +1251,16 @@ func includeReachableTags(st storage.Storer, objs []plumbing.Hash) ([]plumbing.H
 	defer iter.Close()
 
 	added := objs
+	var have map[plumbing.Hash]struct{}
 	err = iter.ForEach(func(ref *plumbing.Reference) error {
 		if ref.Type() != plumbing.HashReference || !ref.Name().IsTag() {
 			return nil
+		}
+		if have == nil {
+			have = make(map[plumbing.Hash]struct{}, len(objs))
+			for _, h := range objs {
+				have[h] = struct{}{}
+			}
 		}
 		var chain []plumbing.Hash
 		seen := make(map[plumbing.Hash]struct{})
