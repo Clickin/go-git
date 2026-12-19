@@ -2638,6 +2638,23 @@ func (s *SuiteDotGit) TestPackRefsRejectsMisplacedPeeledLines() {
 	}
 }
 
+func (s *SuiteDotGit) TestPackRefsRespectsWriterLocks() {
+	fs := s.EmptyFS()
+	dir := New(fs)
+	name := "refs/heads/main"
+	data := []byte("a8d3ffab552895c19b9fcf7aa264d277cde33881\n")
+	s.Require().NoError(util.WriteFile(fs, name, data, 0644))
+	for _, lock := range []string{"packed-refs.lock", name + ".lock"} {
+		s.Require().NoError(util.WriteFile(fs, lock, nil, 0644))
+		s.Require().Error(dir.PackRefs())
+		current, err := util.ReadFile(fs, name)
+		s.Require().NoError(err)
+		s.Require().Equal(data, current)
+		s.Require().NoError(fs.Remove(lock))
+	}
+	s.Require().NoError(dir.PackRefs())
+}
+
 func (s *SuiteDotGit) TestPackRefsPreservesUnpackableLooseRefs() {
 	fs := s.EmptyFS()
 	dir := New(fs)
@@ -2646,7 +2663,7 @@ func (s *SuiteDotGit) TestPackRefsPreservesUnpackableLooseRefs() {
 	unpackable := map[string]string{
 		"refs/heads/alias":         "ref: refs/heads/main\n",
 		"refs/heads/bad\ninjected": newHash + "\n",
-		"refs/heads/main.lock":     newHash + "\n",
+		"refs/heads/other.lock":    newHash + "\n",
 		"refs/heads/bad~name":      newHash + "\n",
 		"refs/heads/zero":          plumbing.ZeroHash.String() + "\n",
 		"refs/heads/gibberish":     "not an object id\n",
@@ -2658,7 +2675,7 @@ func (s *SuiteDotGit) TestPackRefsPreservesUnpackableLooseRefs() {
 	for _, name := range packable {
 		s.Require().NoError(util.WriteFile(fs, name, []byte(newHash+"\n"), 0o644))
 	}
-	packed := oldHash + " refs/heads/alias\n" + oldHash + " refs/heads/main.lock\n" + oldHash + " refs/heads/main\n" +
+	packed := oldHash + " refs/heads/alias\n" + oldHash + " refs/heads/other.lock\n" + oldHash + " refs/heads/main\n" +
 		oldHash + " refs/heads/zero\n" + oldHash + " refs/heads/gibberish\n"
 	s.Require().NoError(util.WriteFile(fs, packedRefsPath, []byte(packed), 0o644))
 	before, err := dir.Refs()
@@ -2679,7 +2696,7 @@ func (s *SuiteDotGit) TestPackRefsPreservesUnpackableLooseRefs() {
 	data, err := util.ReadFile(fs, packedRefsPath)
 	s.Require().NoError(err)
 	s.Require().Contains(string(data), oldHash+" refs/heads/alias\n")
-	s.Require().Contains(string(data), oldHash+" refs/heads/main.lock\n")
+	s.Require().Contains(string(data), oldHash+" refs/heads/other.lock\n")
 	s.Require().Contains(string(data), newHash+" refs/heads/main\n")
 	s.Require().Contains(string(data), oldHash+" refs/heads/zero\n")
 	s.Require().Contains(string(data), oldHash+" refs/heads/gibberish\n")

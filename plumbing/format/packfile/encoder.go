@@ -4,12 +4,15 @@ import (
 	"crypto"
 	"errors"
 	"fmt"
+	stdhash "hash"
+	"hash/crc32"
 	"io"
 
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/internal/sync"
 	"github.com/go-git/go-git/v6/plumbing"
 	cfgformat "github.com/go-git/go-git/v6/plumbing/format/config"
+	"github.com/go-git/go-git/v6/plumbing/format/idxfile"
 	"github.com/go-git/go-git/v6/plumbing/hash"
 	"github.com/go-git/go-git/v6/plumbing/storer"
 	"github.com/go-git/go-git/v6/utils/binary"
@@ -39,6 +42,21 @@ type Encoder struct {
 	hasher         hash.Hash
 
 	useRefDeltas bool
+	index        *idxfile.Writer
+	crc          stdhash.Hash32
+}
+
+// WithIndex records output offsets and CRCs, including rewritten delta headers.
+func WithIndex(index *idxfile.Writer) EncoderOption {
+	return func(e *Encoder) {
+		crc := crc32.NewIEEE()
+		e.w.w = io.MultiWriter(e.w.w, crc)
+		e.index, e.crc = index, crc
+	}
+}
+
+func (e *Encoder) indexEntry(id plumbing.Hash, offset int64) {
+	e.index.Add(id, uint64(offset), e.crc.Sum32())
 }
 
 // EncoderOption configures an Encoder at construction time.
@@ -197,6 +215,10 @@ func (e *Encoder) entry(o *ObjectToPack) (err error) {
 	}
 
 	o.Offset = e.w.Offset()
+	if e.index != nil {
+		e.crc.Reset()
+		defer e.indexEntry(o.Hash(), o.Offset)
+	}
 
 	if o.IsDelta() {
 		if err := e.writeDeltaHeader(o); err != nil {
@@ -279,6 +301,9 @@ func (e *Encoder) footer() (plumbing.Hash, error) {
 	}
 
 	_, err := h.WriteTo(e.w)
+	if err == nil && e.index != nil {
+		err = e.index.OnFooter(h)
+	}
 	return h, err
 }
 

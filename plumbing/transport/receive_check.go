@@ -4,14 +4,12 @@ import (
 	"bufio"
 	"errors"
 	"io"
-	"regexp"
-	"strconv"
 	"strings"
 
+	"github.com/go-git/go-git/v6/internal/fsck"
 	"github.com/go-git/go-git/v6/internal/pathutil"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/filemode"
-	"github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/format/idxfile"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
@@ -174,7 +172,7 @@ func followLinks(st *incomingStorage, id plumbing.Hash, kind plumbing.ObjectType
 					return nil, ErrMissingObject
 				}
 				if modules || attrs {
-					if err := checkMetadata(st, e.Hash, modules); err != nil {
+					if err := fsck.Metadata(st, e.Hash, modules, true); err != nil {
 						return nil, err
 					}
 				}
@@ -192,66 +190,6 @@ func followLinks(st *incomingStorage, id plumbing.Hash, kind plumbing.ObjectType
 		return nil, ErrMissingObject
 	}
 	return todo, nil
-}
-
-func checkMetadata(st *incomingStorage, id plumbing.Hash, modules bool) error {
-	o, err := st.EncodedObject(plumbing.BlobObject, id)
-	if err != nil {
-		return err
-	}
-	if !modules && o.Size() >= 100<<20 {
-		return ErrMissingObject
-	}
-	r, err := o.Reader()
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	if !modules {
-		scanner := bufio.NewScanner(r)
-		scanner.Buffer(make([]byte, 2048), 2048)
-		for scanner.Scan() {
-		}
-		return scanner.Err()
-	}
-	var cfg config.Config
-	if err = config.NewDecoder(r).Decode(&cfg); err != nil {
-		return err
-	}
-	for _, sub := range cfg.Section("submodule").Subsections {
-		if !pathutil.ValidStorageName(sub.Name) {
-			return ErrMissingObject
-		}
-		for _, option := range sub.Options {
-			v := option.Value
-			switch strings.ToLower(option.Key) {
-			case "path", "url":
-				if strings.HasPrefix(v, "-") || strings.ContainsAny(v, "\r\n") {
-					return ErrMissingObject
-				}
-			case "update":
-				if strings.HasPrefix(v, "!") {
-					return ErrMissingObject
-				}
-			}
-		}
-	}
-	return nil
-}
-
-var validIdent = regexp.MustCompile(`^[^<>]* <[^<>]*> (0|[1-9][0-9]*) [+-][0-9]{4}$`)
-
-func validSignature(line, key string) bool {
-	value, ok := strings.CutPrefix(line, key)
-	if !ok {
-		return false
-	}
-	m := validIdent.FindStringSubmatch(value)
-	if m == nil {
-		return false
-	}
-	_, err := strconv.ParseInt(m[1], 10, 64)
-	return err == nil
 }
 
 func checkHeaders(st *incomingStorage, id plumbing.Hash, kind plumbing.ObjectType) error {
@@ -284,7 +222,7 @@ func checkHeaders(st *incomingStorage, id plumbing.Hash, kind plumbing.ObjectTyp
 		return ok && len(v) == 2*id.Size() && plumbing.IsHash(v)
 	}
 	if kind == plumbing.TagObject {
-		if len(fields) > 3 && strings.HasPrefix(fields[3], "tagger ") && !validSignature(fields[3], "tagger ") {
+		if len(fields) > 3 && strings.HasPrefix(fields[3], "tagger ") && !fsck.ValidSignature(fields[3], "tagger ") {
 			return ErrMissingObject
 		}
 		if !validID(fields[0], "object ") || !strings.HasPrefix(fields[1], "type ") || !strings.HasPrefix(fields[2], "tag ") {
@@ -303,7 +241,7 @@ func checkHeaders(st *incomingStorage, id plumbing.Hash, kind plumbing.ObjectTyp
 		fields = fields[1:]
 	}
 	for _, key := range []string{"author ", "committer "} {
-		if len(fields) == 0 || !validSignature(fields[0], key) {
+		if len(fields) == 0 || !fsck.ValidSignature(fields[0], key) {
 			return ErrMissingObject
 		}
 		fields = fields[1:]

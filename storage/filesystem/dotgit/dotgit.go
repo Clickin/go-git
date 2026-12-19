@@ -1911,7 +1911,13 @@ func (d *DotGit) CountLooseRefs() (int, error) {
 // TODO: add an "all" boolean like the `git pack-refs --all` flag.
 // When `all` is false, it would only pack refs that have already been
 // packed, plus all tags.
-func (d *DotGit) PackRefs() (err error) {
+func (d *DotGit) PackRefs() error {
+	return d.withRefFile(packedRefsPath, refLockSuffix, func(billy.File) (bool, error) {
+		return false, d.packRefs()
+	})
+}
+
+func (d *DotGit) packRefs() (err error) {
 	// Lock packed-refs, and create it if it doesn't exist yet.
 	f, err := d.openAndLockPackedRefs(true)
 	if err != nil {
@@ -2036,6 +2042,11 @@ func (d *DotGit) PackRefs() (err error) {
 		return err
 	}
 
+	if syncer, ok := tmp.(interface{ Sync() error }); ok {
+		if err = syncer.Sync(); err != nil {
+			return err
+		}
+	}
 	// Rename the temp packed-refs file.
 	err = d.rewritePackedRefsWhileLocked(tmp, f)
 	if err != nil {
@@ -2045,7 +2056,13 @@ func (d *DotGit) PackRefs() (err error) {
 	// Delete only the loose refs packed above, while holding the packed-refs lock.
 	for _, ref := range refs {
 		path := d.fs.Join(".", ref.Name().String())
-		err = d.fs.Remove(path)
+		err = d.withRefFile(path, refLockSuffix, func(billy.File) (bool, error) {
+			current, err := d.readReferenceFile(".", path)
+			if err != nil || *current != *ref {
+				return false, err
+			}
+			return false, d.fs.Remove(path)
+		})
 		if err != nil && !os.IsNotExist(err) {
 			return err
 		}

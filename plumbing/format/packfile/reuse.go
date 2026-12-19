@@ -271,6 +271,10 @@ func (p *packedSource) emit(i, depth int) error {
 	}
 	if !typ.IsDelta() {
 		p.offsets[h] = p.w.Offset()
+		if p.index != nil {
+			p.crc.Reset()
+			defer p.indexEntry(h, p.w.Offset())
+		}
 		return p.write(raw, 0, entry.CRC32)
 	}
 	if p.window == 0 {
@@ -330,6 +334,10 @@ func (p *packedSource) emit(i, depth int) error {
 		}
 	}
 	p.offsets[h] = p.w.Offset()
+	if p.index != nil {
+		p.crc.Reset()
+		defer p.indexEntry(h, p.w.Offset())
+	}
 	if err := p.deltaHeader(int64(size), base, off); err != nil {
 		return err
 	}
