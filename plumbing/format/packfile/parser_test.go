@@ -944,6 +944,35 @@ func buildOfsOnExternalRefDeltaPack(t *testing.T, base, mid, leaf []byte) []byte
 	return buf.Bytes()
 }
 
+func TestIndexIncomingCompletesThinPack(t *testing.T) {
+	base, mid, leaf := []byte("external base"), []byte("derived blob"), []byte("derived twice")
+	thin := buildOfsOnExternalRefDeltaPack(t, base, mid, leaf)
+	scratch := memory.NewStorage()
+	external := &plumbing.MemoryObject{}
+	external.SetType(plumbing.BlobObject)
+	_, err := external.Write(base)
+	require.NoError(t, err)
+	_, err = scratch.SetEncodedObject(external)
+	require.NoError(t, err)
+	f, err := os.CreateTemp(t.TempDir(), "pack")
+	require.NoError(t, err)
+	defer f.Close()
+	sum, idx, err := packfile.IndexIncoming(bytes.NewReader(thin), f, scratch, config.SHA1)
+	require.NoError(t, err)
+	_, err = f.Seek(0, io.SeekStart)
+	require.NoError(t, err)
+	empty := memory.NewStorage()
+	actual, err := packfile.NewParser(f, packfile.WithStorage(empty)).Parse()
+	require.NoError(t, err)
+	require.Equal(t, sum, actual)
+	for _, data := range [][]byte{base, mid, leaf} {
+		id := blobHash(data)
+		require.NoError(t, empty.HasEncodedObject(id))
+		_, err = idx.FindOffset(id)
+		require.NoError(t, err)
+	}
+}
+
 // TestParserParseRejectsSecondCall pins the single-shot Parser invariant
 // documented on the Parser type: once Parse has been called (whether it
 // returned successfully or with an error mid-walk), a subsequent call

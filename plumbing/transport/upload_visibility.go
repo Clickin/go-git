@@ -21,6 +21,7 @@ type uploadStorage struct {
 	ctx         context.Context
 	patterns    []string
 	allowFilter bool
+	receiveThin bool
 }
 
 func uploadView(ctx context.Context, st storage.Storer, opts *UploadPackRequest) (storage.Storer, error) {
@@ -40,7 +41,7 @@ func uploadView(ctx context.Context, st storage.Storer, opts *UploadPackRequest)
 	if len(patterns) == 0 && !opts.AllowFilter {
 		return st, nil
 	}
-	return &uploadStorage{st, ctx, patterns, opts.AllowFilter}, nil
+	return &uploadStorage{Storer: st, ctx: ctx, patterns: patterns, allowFilter: opts.AllowFilter}, nil
 }
 
 func (s *uploadStorage) visible(name plumbing.ReferenceName) bool {

@@ -57,6 +57,9 @@ func AdvertiseRefs(
 	smart bool,
 	version protocol.Version,
 ) error {
+	return advertiseRefs(st, w, service, smart, version, nil)
+}
+func advertiseRefs(st storage.Storer, w io.Writer, service string, smart bool, version protocol.Version, view *uploadStorage) error {
 	switch service {
 	case UploadPackService, ReceivePackService:
 	default:
@@ -71,8 +74,10 @@ func AdvertiseRefs(
 	ar.Capabilities.Set(capability.OFSDelta)
 	ar.Capabilities.Set(capability.Sideband64k)
 	if forPush {
-		// TODO: support thin-pack
-		ar.Capabilities.Set(capability.NoThin)
+		if view == nil || !view.receiveThin {
+			ar.Capabilities.Set(capability.NoThin)
+		}
+		ar.Capabilities.Set(capability.ReportStatusV2)
 		atomic, err := supportsAtomicPush(st)
 		if err != nil {
 			return err
@@ -105,6 +110,9 @@ func AdvertiseRefs(
 	}
 	ar.Capabilities.Set(capability.ObjectFormat, objectFormat(st).String())
 
+	if view != nil {
+		st = view
+	}
 	// Set references
 	if err := addReferences(st, ar, !forPush); err != nil {
 		return err
@@ -346,7 +354,7 @@ func addReferences(st storage.Storer, ar *packp.AdvRefs, addHead bool) error {
 			return nil
 		}
 		ar.References = append(ar.References, plumbing.NewHashReference(name, hash))
-		if r.Name().IsTag() {
+		if addHead && r.Name().IsTag() {
 			if tag, err := object.GetTag(st, hash); err == nil {
 				ar.References = append(ar.References, plumbing.NewHashReference(
 					plumbing.ReferenceName(name.String()+"^{}"), tag.Target,

@@ -28,7 +28,13 @@ type ReceivePackRequest struct {
 	StatelessRPC  bool
 
 	// Hooks are optional server-side callbacks. The zero value installs none.
-	Hooks ReceivePackHooks
+	Hooks      ReceivePackHooks
+	Quarantine *ReceiveQuarantine
+	HideRefs   []string
+	// RawAdvertisement omits the HTTP service prefix on split SSH exchanges.
+	RawAdvertisement bool
+	// StatusOnly treats successfully reported rejections as completed RPCs.
+	StatusOnly bool
 }
 
 // ReceivePackHooks holds server-side callbacks for ReceivePack.
@@ -39,6 +45,8 @@ type ReceivePackRequest struct {
 // enforce branch protection, signed-commit checks, or other policy without
 // reimplementing receive-pack.
 type ReceivePackHooks struct {
+	// Update can reject one command after PreReceive and before any writes.
+	Update func(context.Context, *PreReceiveInfo, *packp.Command) error
 	// PreReceive runs after the packfile is unpacked but before any ref is
 	// updated. Returning a non-nil error refuses every ref with err.Error()
 	// as the report-status reason; refs are not updated and PostReceive is
@@ -133,6 +141,21 @@ func ReceivePack(
 		opts = &ReceivePackRequest{}
 	}
 
+	view := &uploadStorage{Storer: st, ctx: ctx, receiveThin: opts.Quarantine != nil}
+	if opts.Quarantine != nil || len(opts.HideRefs) > 0 {
+		cfg, err := st.Config()
+		if err != nil {
+			return err
+		}
+		if cfg.Raw != nil {
+			for _, sec := range cfg.Raw.Sections {
+				if sec.IsName("transfer") || sec.IsName("receive") {
+					view.patterns = append(view.patterns, sec.OptionAll("hideRefs")...)
+				}
+			}
+		}
+		view.patterns = append(view.patterns, opts.HideRefs...)
+	}
 	if opts.AdvertiseRefs || !opts.StatelessRPC {
 		v := ProtocolVersion(opts.GitProtocol)
 		switch v {
@@ -143,7 +166,7 @@ func ReceivePack(
 			return fmt.Errorf("%w: %q", ErrUnsupportedVersion, v)
 		}
 
-		if err := AdvertiseRefs(ctx, st, w, ReceivePackService, opts.StatelessRPC, v); err != nil {
+		if err := advertiseRefs(st, w, ReceivePackService, opts.StatelessRPC && !opts.RawAdvertisement, v, view); err != nil {
 			return err
 		}
 	}
@@ -197,7 +220,7 @@ func ReceivePack(
 	}
 
 	if updreq.Capabilities.Supports(capability.PushOptions) {
-		if err := pushOpts.Decode(rd); err != nil {
+		if err := pushOpts.Decode(io.LimitReader(rd, 1<<20)); err != nil {
 			return fmt.Errorf("decoding push-options: %w", err)
 		}
 	}
@@ -212,7 +235,21 @@ func ReceivePack(
 
 	// Receive the packfile
 	var unpackErr error
-	if needPackfile {
+	original := st
+	if q := opts.Quarantine; q != nil {
+		var pack io.Reader
+		if needPackfile {
+			pack = rd
+		}
+		incoming, idx, e := q.unpack(ctx, st, pack)
+		if e != nil {
+			unpackErr = errors.New("invalid pack")
+		} else {
+			defer incoming.objects.Close()
+			st = incoming
+			unpackErr = q.check(incoming, idx, updreq.Commands)
+		}
+	} else if needPackfile {
 		unpackErr = packfile.UpdateObjectStorage(st, rd)
 	}
 
@@ -252,18 +289,24 @@ func ReceivePack(
 	// does not terminate the stream the client is demuxing. Routing all three
 	// exits through one function is what stops one of them from answering
 	// without that second flush.
+	reported := false
+	defer func() {
+		if opts.StatusOnly && reported {
+			err = nil
+		}
+	}()
 	report := func(unpackErr error, cmdStatus map[plumbing.ReferenceName]error) error {
 		if reportStatus {
 			if err := sendReportStatus(writeCloser, updreq.Commands, unpackErr, cmdStatus); err != nil {
 				return err
 			}
 		}
-		if !useSideband {
-			return nil
+		if useSideband {
+			if err := pktline.WriteFlush(w); err != nil {
+				return fmt.Errorf("flushing sideband: %w", err)
+			}
 		}
-		if err := pktline.WriteFlush(w); err != nil {
-			return fmt.Errorf("flushing sideband: %w", err)
-		}
+		reported = reportStatus
 		return nil
 	}
 
@@ -309,28 +352,68 @@ func ReceivePack(
 		return fmt.Errorf("%w: %q", ErrDuplicateRefname, dup)
 	}
 
-	if opts.Hooks.PreReceive != nil {
-		info := &PreReceiveInfo{
-			Storer:      st,
-			Commands:    updreq.Commands,
-			PushOptions: pushOpts.Options,
-			Progress:    progress,
+	info := &PreReceiveInfo{
+		Storer:      st,
+		Commands:    updreq.Commands,
+		PushOptions: pushOpts.Options,
+		Progress:    progress,
+	}
+	var hookErr error
+	for _, cmd := range updreq.Commands {
+		if opts.Quarantine != nil && checkRefname(cmd.Name) != nil {
+			hookErr = ErrFunnyRefname
+			break
 		}
-		if hookErr := opts.Hooks.PreReceive(ctx, info); hookErr != nil {
-			rejected := make(map[plumbing.ReferenceName]error, len(updreq.Commands))
-			for _, cmd := range updreq.Commands {
-				rejected[cmd.Name] = hookErr
-			}
-			if err := report(nil, rejected); err != nil {
-				return err
-			}
-			return hookErr
+	}
+	if hookErr == nil && opts.Hooks.PreReceive != nil {
+		hookErr = opts.Hooks.PreReceive(ctx, info)
+	}
+	if hookErr != nil {
+		rejected := make(map[plumbing.ReferenceName]error, len(updreq.Commands))
+		for _, cmd := range updreq.Commands {
+			rejected[cmd.Name] = hookErr
 		}
+		if err := report(nil, rejected); err != nil {
+			return err
+		}
+		return hookErr
 	}
 
 	var firstErr error
 	cmdStatus := make(map[plumbing.ReferenceName]error)
+	for _, cmd := range updreq.Commands {
+		e := ctx.Err()
+		if !view.visible(cmd.Name) {
+			e = errors.New("hidden ref")
+		}
+		if e == nil && opts.Quarantine != nil {
+			e = opts.Quarantine.policy(st, cmd)
+		}
+		if e == nil && opts.Hooks.Update != nil {
+			e = opts.Hooks.Update(ctx, info, cmd)
+		}
+		if e != nil {
+			setStatus(cmdStatus, &firstErr, cmd.Name, e)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if q := opts.Quarantine; q != nil {
+		if err := q.prepare(st, updreq.Commands); err != nil {
+			return err
+		}
+	}
 	updateReferences(st, updreq, cmdStatus, &firstErr)
+	if q := opts.Quarantine; q != nil {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(err, q.Recover(original))
+		}
+		if err := q.finish(original, cmdStatus); err != nil {
+			return errors.Join(err, q.Recover(original))
+		}
+		st = original
+	}
 
 	if opts.Hooks.PostReceive != nil {
 		applied := make([]*packp.Command, 0, len(updreq.Commands))
@@ -545,6 +628,9 @@ func updateReferences(st storage.Storer, req *packp.UpdateRequests, cmdStatus ma
 		if atomic && *firstErr != nil {
 			break
 		}
+		if cmdStatus[cmd.Name] != nil {
+			continue
+		}
 		if err := checkRefname(cmd.Name); err != nil {
 			setStatus(cmdStatus, firstErr, cmd.Name, err)
 			continue
@@ -596,6 +682,10 @@ func updateReferences(st storage.Storer, req *packp.UpdateRequests, cmdStatus ma
 			}
 
 			if current.Hash() != cmd.Old {
+				if _, strict := st.(*incomingStorage); strict {
+					conflict(cmd.Name, storage.ErrReferenceHasChanged)
+					continue
+				}
 				// Git permits removal of a corrupt ref when the supplied old
 				// object is missing. A present old object must match the ref.
 				// See https://github.com/git/git/blob/1630431f326e15fcde608827b5ff38422528eb59/builtin/receive-pack.c#L1604-L1619.
@@ -686,6 +776,9 @@ func applyReference(st storer.ReferenceStorer, old, next *plumbing.Reference, at
 		} else if !errors.Is(err, plumbing.ErrReferenceNotFound) {
 			return err
 		}
+	}
+	if _, ok := st.(*incomingStorage); ok {
+		return st.CheckAndSetReference(next, plumbing.NewHashReference(next.Name(), plumbing.ZeroHash))
 	}
 	return st.SetReference(next)
 }
