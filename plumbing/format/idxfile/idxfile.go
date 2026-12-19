@@ -98,9 +98,9 @@ type MemoryIndex struct {
 	// IdxChecksum is the checksum of the index file.
 	IdxChecksum plumbing.Hash
 
-	offsetHash      map[int64]plumbing.Hash
-	offsetBuildOnce sync.Once
-	mu              sync.RWMutex
+	mu      sync.Mutex
+	last    Entry
+	reverse []PackPosition
 
 	objectIDSize int
 }
@@ -188,12 +188,9 @@ func (idx *MemoryIndex) FindOffset(h plumbing.Hash) (int64, error) {
 		return 0, err
 	}
 
-	// Save the offset for reverse lookup
+	// A read by the offset just found needs no full reverse index.
 	idx.mu.Lock()
-	if idx.offsetHash == nil {
-		idx.offsetHash = make(map[int64]plumbing.Hash)
-	}
-	idx.offsetHash[int64(offset)] = h
+	idx.last = Entry{Offset: offset, Hash: h}
 	idx.mu.Unlock()
 
 	return int64(offset), nil
@@ -234,72 +231,30 @@ func (idx *MemoryIndex) getCRC32(firstLevel, secondLevel int) uint32 {
 
 // FindHash implements the Index interface.
 func (idx *MemoryIndex) FindHash(o int64) (plumbing.Hash, error) {
-	var hash plumbing.Hash
-	var ok bool
-
-	idx.mu.RLock()
-	if idx.offsetHash != nil {
-		if hash, ok = idx.offsetHash[o]; ok {
-			idx.mu.RUnlock()
-			return hash, nil
+	idx.mu.Lock()
+	if o > 0 && idx.last.Offset == uint64(o) {
+		h := idx.last.Hash
+		idx.mu.Unlock()
+		return h, nil
+	}
+	if idx.reverse == nil {
+		var err error
+		idx.reverse, err = idx.buildPackOrder()
+		if err != nil {
+			idx.mu.Unlock()
+			return plumbing.ZeroHash, err
 		}
 	}
-	idx.mu.RUnlock()
+	order := idx.reverse
+	idx.mu.Unlock()
 
-	var genErr error
-	idx.offsetBuildOnce.Do(func() {
-		genErr = idx.genOffsetHash()
+	i, ok := slices.BinarySearchFunc(order, uint64(o), func(p PackPosition, off uint64) int {
+		return cmp.Compare(p.Offset, off)
 	})
-	if genErr != nil {
-		return plumbing.ZeroHash, genErr
-	}
-
-	idx.mu.RLock()
-	hash, ok = idx.offsetHash[o]
-	idx.mu.RUnlock()
-
 	if !ok {
 		return plumbing.ZeroHash, plumbing.ErrObjectNotFound
 	}
-
-	return hash, nil
-}
-
-// genOffsetHash generates the offset/hash mapping for reverse search.
-func (idx *MemoryIndex) genOffsetHash() error {
-	count, err := idx.Count()
-	if err != nil {
-		return err
-	}
-
-	offsetHash := make(map[int64]plumbing.Hash, count)
-
-	var hash plumbing.Hash
-	hash.ResetBySize(idx.objectIDSize)
-
-	i := uint32(0)
-	for firstLevel, fanoutValue := range idx.Fanout {
-		mappedFirstLevel := idx.FanoutMapping[firstLevel]
-		for secondLevel := uint32(0); i < fanoutValue; i++ {
-			_, err = hash.Write(idx.Names[mappedFirstLevel][secondLevel*uint32(idx.idSize()):])
-			if err != nil {
-				return fmt.Errorf("cannot write name to hash: %w", err)
-			}
-
-			off, err := idx.getOffset(mappedFirstLevel, int(secondLevel))
-			if err != nil {
-				return err
-			}
-			offsetHash[int64(off)] = hash
-			secondLevel++
-		}
-	}
-
-	idx.mu.Lock()
-	idx.offsetHash = offsetHash
-	idx.mu.Unlock()
-
-	return nil
+	return order[i].hash(idx), nil
 }
 
 // Count implements the Index interface.
@@ -381,6 +336,17 @@ type PackPosition struct {
 
 // PackOrder returns compact positions ordered by offset in the pack.
 func (idx *MemoryIndex) PackOrder() ([]PackPosition, error) {
+	idx.mu.Lock()
+	order := idx.reverse
+	idx.mu.Unlock()
+	if order != nil {
+		// The caller owns its slice, not the index used for delta lookups.
+		return slices.Clone(order), nil
+	}
+	return idx.buildPackOrder()
+}
+
+func (idx *MemoryIndex) buildPackOrder() ([]PackPosition, error) {
 	n, err := idx.Count()
 	if err != nil {
 		return nil, err
@@ -401,10 +367,13 @@ func (idx *MemoryIndex) PackOrder() ([]PackPosition, error) {
 
 // Entry reads this position from the originating memory index.
 func (p PackPosition) Entry(idx *MemoryIndex) Entry {
-	b, i := int(p.bucket), int(p.slot)
-	size := idx.idSize()
-	h, _ := plumbing.FromBytes(idx.Names[b][i*size : (i+1)*size])
-	return Entry{Hash: h, CRC32: idx.getCRC32(b, i), Offset: p.Offset}
+	return Entry{Hash: p.hash(idx), CRC32: idx.getCRC32(int(p.bucket), int(p.slot)), Offset: p.Offset}
+}
+
+func (p PackPosition) hash(idx *MemoryIndex) plumbing.Hash {
+	size, i := idx.idSize(), int(p.slot)
+	h, _ := plumbing.FromBytes(idx.Names[p.bucket][i*size : (i+1)*size])
+	return h
 }
 
 func (idx *MemoryIndex) idSize() int {

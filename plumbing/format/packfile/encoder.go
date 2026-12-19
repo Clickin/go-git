@@ -109,13 +109,11 @@ func NewEncoder(w io.Writer, s storer.EncodedObjectStorer, useRefDeltas bool, op
 
 	mw := io.MultiWriter(w, h)
 	ow := newOffsetWriter(mw)
-	zw := sync.GetZlibWriter(mw)
 	sel := NewDeltaSelector(s)
 	e := &Encoder{
 		deltaSelector:  sel,
 		objectSelector: sel,
 		w:              ow,
-		zw:             zw,
 		hasher:         h,
 		useRefDeltas:   useRefDeltas,
 	}
@@ -138,6 +136,8 @@ func (e *Encoder) Encode(
 	hashes []plumbing.Hash,
 	packWindow uint,
 ) (plumbing.Hash, error) {
+	defer e.releaseWriter()
+
 	// Without delta selection no entry needs another object's contents.
 	// Stream instead of retaining the entire inflated pack in memory.
 	if packWindow == 0 && e.objectSelector == e.deltaSelector {
@@ -230,8 +230,11 @@ func (e *Encoder) entry(o *ObjectToPack) (err error) {
 		}
 	}
 
-	e.zw.Reset(e.w)
-
+	if e.zw == nil {
+		e.zw = sync.GetZlibWriter(e.w)
+	} else {
+		e.zw.Reset(e.w)
+	}
 	defer ioutil.CheckClose(e.zw, &err)
 
 	or, err := o.Object.Reader()
@@ -243,6 +246,15 @@ func (e *Encoder) entry(o *ObjectToPack) (err error) {
 
 	_, err = ioutil.CopyBufferPool(e.zw, or)
 	return err
+}
+
+func (e *Encoder) releaseWriter() {
+	if e.zw != nil {
+		// Do not retain the response stream in the pool.
+		e.zw.Reset(io.Discard)
+		sync.PutZlibWriter(e.zw)
+		e.zw = nil
+	}
 }
 
 func (e *Encoder) writeBaseIfDelta(o *ObjectToPack) error {

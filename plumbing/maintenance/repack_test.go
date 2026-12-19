@@ -25,7 +25,12 @@ func TestRepackOracle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Fatal(p.Kill())
+		if err := p.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		// On macOS Kill can return before the signal terminates this process.
+		time.Sleep(time.Second)
+		t.Fatal("child survived Kill")
 	}
 	exe, err := exec.LookPath("git")
 	if err != nil {

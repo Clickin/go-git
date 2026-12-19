@@ -336,6 +336,11 @@ func (t *Tree) Decode(o plumbing.EncodedObject) (err error) {
 	r := sync.GetBufioReader(reader)
 	defer sync.PutBufioReader(r)
 
+	// A directory entry needs at least "40000 x\x00" plus the object ID.
+	// Bound the hint because the declared size comes from the repository.
+	if n := o.Size() / int64(8+t.Hash.Size()); n > 0 {
+		t.Entries = make([]TreeEntry, 0, min(n, 1024))
+	}
 	var prevSortName string
 	for {
 		mode, err := readTreeEntryMode(r)

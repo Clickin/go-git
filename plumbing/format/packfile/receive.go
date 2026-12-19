@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 
-	"github.com/go-git/go-git/v6/internal/sync"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/format/idxfile"
@@ -92,9 +91,8 @@ func appendBases(f *os.File, end int64, s storer.EncodedObjectStorer, format con
 		return plumbing.ZeroHash, err
 	}
 	crc := crc32.NewIEEE()
-	enc := &Encoder{zw: sync.GetZlibWriter(io.Discard)}
-	defer sync.PutZlibWriter(enc.zw)
-	enc.hasher = h
+	enc := &Encoder{hasher: h}
+	defer enc.releaseWriter()
 	enc.w = newOffsetWriter(io.MultiWriter(f, crc, h))
 	enc.w.offset = end
 	for _, id := range bases {

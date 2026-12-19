@@ -57,6 +57,7 @@ func (e *Encoder) EncodeWithReuse(ctx context.Context, hashes []plumbing.Hash, w
 	if e.objectSelector != e.deltaSelector {
 		return e.Encode(hashes, window)
 	}
+	defer e.releaseWriter()
 	r := &reuseEncoder{Encoder: e, ctx: ctx, offsets: make(map[plumbing.Hash]int64, len(hashes)), bases: bases, window: min(window, 32)}
 	for _, h := range hashes {
 		r.offsets[h] = 0

@@ -400,6 +400,21 @@ func TestMemoryIndex_EntriesWithPrefix_NoMatch(t *testing.T) {
 	assert.Equal(t, io.EOF, err)
 }
 
+func TestPackOrderDoesNotAliasReverseIndex(t *testing.T) {
+	idx, err := fixtureIndex()
+	require.NoError(t, err)
+	_, err = idx.FindHash(1)
+	require.ErrorIs(t, err, plumbing.ErrObjectNotFound)
+	order, err := idx.PackOrder()
+	require.NoError(t, err)
+	clear(order)
+	for i, off := range fixtureOffsets {
+		h, err := idx.FindHash(off)
+		require.NoError(t, err)
+		require.Equal(t, fixtureHashes[i], h)
+	}
+}
+
 func TestOffsetHashConcurrentPopulation(t *testing.T) {
 	t.Parallel()
 	idx, err := fixtureIndex()
@@ -417,10 +432,14 @@ func TestOffsetHashConcurrentPopulation(t *testing.T) {
 		})
 	}
 
-	for _, off := range fixtureOffsets {
+	for i, off := range fixtureOffsets {
 		wg.Go(func() {
 			for range 3000 {
-				_, _ = idx.FindHash(off)
+				h, err := idx.FindHash(off)
+				if err != nil || h != fixtureHashes[i] {
+					t.Errorf("FindHash(%d) = %s, %v", off, h, err)
+					return
+				}
 			}
 		})
 	}
