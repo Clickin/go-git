@@ -1322,8 +1322,7 @@ func (s *ObjectStorage) DeleteOldObjectPackAndIndex(h plumbing.Hash, t time.Time
 		return err
 	}
 
-	// The pack outlives the call when it is too new to delete, or when it is
-	// also stored under a name other than pack-<hash>, which is left in place.
+	// A kept, recent or loose-objects copy may still be readable.
 	// When the listing fails, the entry is dropped as if the pack were gone,
 	// since keeping it for a deleted pack would route reads to missing files.
 	packs, err := s.dir.ObjectPacks()

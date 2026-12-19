@@ -73,7 +73,7 @@ func (inv *inventory) prune(ctx context.Context, stem string) error {
 		}
 		// Retire the index first: a crash can leave an unindexed pack but
 		// never an index advertising objects in a missing pack.
-		for _, ext := range []string{".idx", ".rev", ".bitmap", ".mtimes", ".pack"} {
+		for _, ext := range []string{".idx", ".rev", ".bitmap", ".mtimes", ".pack", ".promisor"} {
 			if err := os.Remove(old + ext); err != nil && !os.IsNotExist(err) {
 				return err
 			}
@@ -145,6 +145,16 @@ func publish(ctx context.Context, src *filesystem.Storage, dir string, ids []plu
 	stem := filepath.Join(packdir, "pack-"+sum.String())
 	if _, err = os.Stat(stem + ".keep"); err == nil {
 		return "", errors.New("refusing to replace kept pack")
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	// A canonical-looking name can belong to a different pack. Never
+	// overwrite it during publication, even with the destination locked.
+	if existing, err := os.Open(stem + ".pack"); err == nil {
+		err = packfile.Verify(ctx, existing, idx, sum.Format(), nil)
+		if err = errors.Join(err, existing.Close()); err != nil {
+			return "", err
+		}
 	} else if !os.IsNotExist(err) {
 		return "", err
 	}

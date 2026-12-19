@@ -2019,11 +2019,7 @@ func testObjectPacks(s *SuiteDotGit, fs billy.Filesystem, dir *DotGit, f *fixtur
 		"pack-DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
 		"pack-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
 	} {
-		for _, ext := range []string{packExt, idxExt} {
-			file, err := fs.Create("objects/pack/" + base + ext)
-			s.Require().NoError(err)
-			s.Require().NoError(file.Close())
-		}
+		writeNamedPack(s.T(), fs, f, base, packExt, idxExt)
 	}
 
 	hashes, err := dir.ObjectPacks()

@@ -4230,6 +4230,51 @@ func (s *RepositorySuite) TestRepackObjectsKeepsPackWithoutIndex() {
 	s.Require().NoError(err)
 }
 
+func TestRepackRenamedPack(t *testing.T) {
+	t.Parallel()
+	requireGitBinary(t)
+	for _, format := range []string{"sha1", "sha256"} {
+		t.Run(format, func(t *testing.T) {
+			if !gitAtLeast(t, 2, 29, 0) {
+				t.Skip("git init --object-format requires Git 2.29")
+			}
+			dir := t.TempDir()
+			git(t, dir, "init", "-q", "--object-format="+format)
+			git(t, dir, "commit", "--allow-empty", "-qm", "first")
+			first := plumbing.NewHash(strings.TrimSpace(git(t, dir, "rev-parse", "HEAD")))
+			git(t, dir, "repack", "-ad")
+			packDir := filepath.Join(dir, ".git", "objects", "pack")
+			files, err := filepath.Glob(filepath.Join(packDir, "pack-*"))
+			require.NoError(t, err)
+			base := filepath.Join(packDir, "pack-"+strings.Repeat("1", first.HexSize()))
+			for _, file := range files {
+				require.NoError(t, os.Rename(file, base+filepath.Ext(file)))
+			}
+			git(t, dir, "fsck")
+			git(t, dir, "commit", "--allow-empty", "-qm", "second")
+
+			repo, err := PlainOpen(dir)
+			require.NoError(t, err)
+			defer func() { _ = repo.Close() }()
+			_, err = repo.CommitObject(first)
+			require.NoError(t, err)
+			iter, err := repo.CommitObjects()
+			require.NoError(t, err)
+			var commits []plumbing.Hash
+			require.NoError(t, iter.ForEach(func(c *object.Commit) error {
+				commits = append(commits, c.Hash)
+				return nil
+			}))
+			require.Contains(t, commits, first)
+			require.NoError(t, repo.RepackObjects(&RepackConfig{}))
+			for _, file := range files {
+				require.NoFileExists(t, base+filepath.Ext(file))
+			}
+			git(t, dir, "fsck")
+		})
+	}
+}
+
 // The loose-objects task packs every loose object into loose-<hash>.pack,
 // including blobs only the index reaches. RepackObjects packs only what the
 // refs reach, whereas `git repack` also passes --indexed-objects and --reflog

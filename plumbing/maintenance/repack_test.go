@@ -70,6 +70,20 @@ func TestRepackOracle(t *testing.T) {
 	if len(packs()) != 2 {
 		t.Fatal(packs())
 	}
+	for _, pack := range packs() {
+		if pack == kept {
+			continue
+		}
+		files, err := filepath.Glob(strings.TrimSuffix(pack, ".pack") + ".*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range files {
+			if err = os.Rename(file, filepath.Join(filepath.Dir(file), "renamed"+filepath.Ext(file))); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	git("", "update-ref", "--no-deref", "HEAD", commit("detached"))
 	logTip := commit("reflog")
 	git("", "update-ref", "--create-reflog", "refs/heads/log", logTip)

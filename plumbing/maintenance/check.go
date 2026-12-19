@@ -105,13 +105,20 @@ func (inv *inventory) scan(ctx context.Context) error {
 	}
 	for _, f := range files {
 		name, ok := strings.CutSuffix(f.Name(), ".pack")
-		if !ok || !strings.HasPrefix(name, "pack-") {
-			continue
-		}
-		if id, ok := plumbing.FromHex(strings.TrimPrefix(name, "pack-")); !ok || id.Size() != inv.format.Size() {
+		if !ok || strings.HasPrefix(name, ".") || !f.Type().IsRegular() {
 			continue
 		}
 		stem := filepath.Join(packdir, name)
+		idx, err := os.Lstat(stem + ".idx")
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !idx.Mode().IsRegular() {
+			continue
+		}
 		info, err := f.Info()
 		if err != nil {
 			return err

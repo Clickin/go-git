@@ -5,7 +5,6 @@ import (
 	iofs "io/fs"
 	"path"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,7 +26,11 @@ import (
 func writeFixturePack(t *testing.T, fs billy.Filesystem, base string, exts ...string) plumbing.Hash {
 	t.Helper()
 
-	f := fixtures.Basic().One()
+	return writeNamedPack(t, fs, fixtures.Basic().One(), base, exts...)
+}
+
+func writeNamedPack(t *testing.T, fs billy.Filesystem, f *fixtures.Fixture, base string, exts ...string) plumbing.Hash {
+	t.Helper()
 	sources := map[string]func() (billy.File, error){
 		packExt: f.Packfile,
 		idxExt:  f.Idx,
@@ -124,6 +127,31 @@ func TestLooseObjectsPackIsReadable(t *testing.T) {
 	})
 }
 
+func TestRenamedPackWriterAndDeletion(t *testing.T) {
+	t.Parallel()
+
+	forEachAccessMode(t, func(t *testing.T, opts Options) {
+		fs := memfs.New()
+		h := writeFixturePack(t, fs, "renamed", packExt, idxExt, revExt, ".bitmap", ".mtimes", ".keep")
+		dot := NewWithOptions(fs, opts)
+		defer func() { _ = dot.Close() }()
+		names := packDirNames(t, fs)
+
+		w, err := dot.NewPromisorObjectPack("")
+		require.NoError(t, err)
+		_, err = w.Write(packBytes(t, fixtures.Basic().One()))
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+		require.ElementsMatch(t, names, packDirNames(t, fs))
+
+		require.NoError(t, dot.DeleteOldObjectPackAndIndex(h, time.Time{}))
+		require.ElementsMatch(t, names, packDirNames(t, fs))
+		require.NoError(t, fs.Rename("objects/pack/renamed.keep", "objects/pack/renamed.promisor"))
+		require.NoError(t, dot.DeleteOldObjectPackAndIndex(h, time.Time{}))
+		require.Empty(t, packDirNames(t, fs))
+	})
+}
+
 func TestPackNamesWithoutMatchingIndexAreIgnored(t *testing.T) {
 	t.Parallel()
 
@@ -133,7 +161,6 @@ func TestPackNamesWithoutMatchingIndexAreIgnored(t *testing.T) {
 		writeFixturePack(t, fs, "loose-"+h, idxExt)
 		writeFixturePack(t, fs, "other-"+h, packExt)
 		writeFixturePack(t, fs, "pack-"+h, idxExt)
-		writeFixturePack(t, fs, "loose-0123", packExt, idxExt)
 		dot := NewWithOptions(fs, opts)
 
 		packs, err := dot.ObjectPacks()
@@ -356,8 +383,8 @@ func TestOneListingFindsEveryLooseObjectsPack(t *testing.T) {
 
 	fs := &readDirCounter{Filesystem: memfs.New()}
 	first := writeFixturePack(t, fs, "loose-"+fixtures.Basic().One().PackfileHash, packExt, idxExt)
-	second := plumbing.NewHash(strings.Repeat("1", first.HexSize()))
-	writeFixturePack(t, fs, "loose-"+second.String(), packExt, idxExt)
+	second := writeNamedPack(t, fs, fixtures.Basic().ByTag("ref-delta").One(), "arbitrary", packExt, idxExt)
+	require.NotEqual(t, first, second)
 	dot := NewWithOptions(fs, Options{})
 	defer func() { _ = dot.Close() }()
 

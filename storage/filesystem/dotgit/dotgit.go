@@ -645,9 +645,8 @@ func (d *DotGit) packCatalog() ([]plumbing.Hash, map[plumbing.Hash][]string, err
 // scanPacks lists objects/pack: like git, any .pack with an .idx of the same
 // base name is a pack whatever its prefix, so the loose-<hash> packs of
 // `git maintenance run --task=loose-objects` are read alongside pack-<hash>.
-// Unlike git, the base name must end in -<hash>, which is the pack checksum
-// and the key the pack is listed under; two names sharing a hash hold the
-// same pack, and pack-<hash>, the name go-git itself writes, is listed first.
+// JGit can name packs independently of their checksum. Group copies by
+// the checksum in the index, preferring the canonical pack-<hash> name.
 //
 // Names starting with a dot are skipped: `git repack` writes its packs as
 // .tmp-<pid>-pack-<hash> and then renames them, so reading one races with
@@ -668,7 +667,7 @@ func (d *DotGit) scanPacks() ([]plumbing.Hash, map[plumbing.Hash][]string, error
 	withIdx := make(map[string]struct{}, len(files))
 	for _, f := range files {
 		n := f.Name()
-		if strings.HasPrefix(n, ".") {
+		if strings.HasPrefix(n, ".") || !f.Type().IsRegular() {
 			continue
 		}
 		if base, ok := strings.CutSuffix(n, packExt); ok {
@@ -684,9 +683,22 @@ func (d *DotGit) scanPacks() ([]plumbing.Hash, map[plumbing.Hash][]string, error
 			continue
 		}
 
-		h, ok := packBaseHash(base)
-		if !ok {
+		h, err := d.packTrailer(base, idxExt)
+		if os.IsNotExist(err) {
 			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		sum, err := d.packTrailer(base, packExt)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if sum != h {
+			return nil, nil, fmt.Errorf("%w: packfile mismatch: %s.idx lists %s, pack has %s", idxfile.ErrMalformedIdxFile, base, h, sum)
 		}
 
 		if _, seen := bases[h]; !seen {
@@ -699,21 +711,40 @@ func (d *DotGit) scanPacks() ([]plumbing.Hash, map[plumbing.Hash][]string, error
 		}
 	}
 
+	if !d.options.ExclusiveAccess {
+		found := make(map[plumbing.Hash]string, len(bases))
+		for h, b := range bases {
+			found[h] = b[0]
+		}
+		d.foundBasesMu.Lock()
+		d.foundBases = found
+		d.foundBasesMu.Unlock()
+	}
 	return packs, bases, nil
 }
 
-// packBaseHash parses the hash from a pack base name of the form
-// <prefix>-<hash>, which is how `git pack-objects <base-name>` names its
-// output.
-func packBaseHash(base string) (plumbing.Hash, bool) {
-	i := strings.LastIndexByte(base, '-')
-	if i < 0 {
-		return plumbing.ZeroHash, false
+// The pack checksum ends the pack and precedes the index's own checksum.
+func (d *DotGit) packTrailer(base, ext string) (h plumbing.Hash, err error) {
+	f, err := d.fs.Open(d.packFilePath(base, ext))
+	if err != nil {
+		return h, err
 	}
+	defer ioutil.CheckClose(f, &err)
 
-	hex := base[i+1:]
-	h := plumbing.NewHash(hex)
-	return h, !h.IsZero() && h.String() == hex
+	h.ResetBySize(d.options.ObjectFormat.Size())
+	offset := -int64(h.Size())
+	if ext == idxExt {
+		offset *= 2
+	}
+	pos, err := f.Seek(offset, io.SeekEnd)
+	if err != nil {
+		return h, err
+	}
+	if pos < 0 {
+		return h, io.ErrUnexpectedEOF
+	}
+	_, err = h.ReadFrom(f)
+	return h, err
 }
 
 // cachedPackBase returns the base name the pack is listed under in the
@@ -733,11 +764,7 @@ func (d *DotGit) cachedPackBase(hash plumbing.Hash) (string, error) {
 
 // withPackFile calls op with the path of the pack's file with extension ext.
 // A file that does not exist is reported as [ErrPackfileNotFound], whatever
-// the access mode. Outside ExclusiveAccess, op is tried on the base name the
-// last directory listing found the pack under, or pack-<hash> when it has
-// not been listed, and the directory is listed again only when the pack has
-// not been listed or its .pack is gone, so the common case costs no syscall
-// beyond op itself.
+// the access mode. Resolve a missing or stale record from the directory.
 func (d *DotGit) withPackFile(hash plumbing.Hash, ext string, op func(path string) error) error {
 	opAt := func(base string) error {
 		err := op(d.packFilePath(base, ext))
@@ -759,44 +786,26 @@ func (d *DotGit) withPackFile(hash plumbing.Hash, ext string, op func(path strin
 	d.foundBasesMu.Lock()
 	base, recorded := d.foundBases[hash]
 	d.foundBasesMu.Unlock()
-	if !recorded {
-		base = packPrefix + hash.String()
-	}
-
-	err := opAt(base)
-	if !errors.Is(err, ErrPackfileNotFound) {
-		return err
-	}
-
-	// A recorded name can go stale, for instance when another goroutine
-	// lists the directory while DeleteOldObjectPackAndIndex removes the
-	// pack. The lazy index reopens the .idx without opening the .pack, so
-	// the .pack is checked before trusting the record.
-	if recorded && ext != packExt {
-		if _, statErr := d.fs.Lstat(d.packFilePath(base, packExt)); statErr == nil {
+	if recorded {
+		err := opAt(base)
+		if !errors.Is(err, ErrPackfileNotFound) {
 			return err
+		}
+		if ext != packExt {
+			if _, statErr := d.fs.Lstat(d.packFilePath(base, packExt)); statErr == nil {
+				return err
+			}
 		}
 	}
 
-	_, bases, scanErr := d.scanPacks()
-	if scanErr != nil {
-		return scanErr
-	}
-
-	found := make(map[plumbing.Hash]string, len(bases))
-	for h, b := range bases {
-		found[h] = b[0]
-	}
-	d.foundBasesMu.Lock()
-	d.foundBases = found
-	d.foundBasesMu.Unlock()
-
-	listed, ok := found[hash]
-	if !ok || listed == base {
+	_, bases, err := d.scanPacks()
+	if err != nil {
 		return err
 	}
-
-	return opAt(listed)
+	if len(bases[hash]) == 0 || bases[hash][0] == base {
+		return ErrPackfileNotFound
+	}
+	return opAt(bases[hash][0])
 }
 
 // packFilePath returns the path of the file with extension ext of the pack
@@ -1042,87 +1051,39 @@ func (a packHandleAdapter) PackHash() (plumbing.Hash, error) {
 	return m.ID, nil
 }
 
-// DeleteOldObjectPackAndIndex removes the pack-<hash> copy of a pack and its
-// index if older than t. Copies under other names, such as the loose-<hash>
-// packs of `git maintenance run --task=loose-objects`, are left in place, and
-// while they are, pack-<hash> files that are missing are not an error: those
-// packs hold objects that only the index or a reflog reach, which a repack
-// that walks only the refs does not copy into the pack that replaces them.
-//
-// The .pack, .idx, .rev and .promisor files are each attempted independently;
-// any failures are joined into the returned error so a partial failure cannot
-// leave orphaned siblings on disk. A missing .rev is not an error — the
-// reverse index is optional and may have been generated only in memory — and
-// neither is a missing .promisor, which only packs fetched from a promisor
-// remote carry.
-//
-// The .promisor is the one sibling that is not independent: it is removed only
-// once the pack itself is gone, since a pack left on disk without it reads as
-// corrupt.
+// DeleteOldObjectPackAndIndex removes old copies and their sidecars.
+// Preserve Git's loose-objects packs: a refs-only repack may omit staged
+// objects or objects reachable only through a reflog.
 func (d *DotGit) DeleteOldObjectPackAndIndex(hash plumbing.Hash, t time.Time) error {
-	var errs []error
-	if err := d.cleanPackList(); err != nil {
-		errs = append(errs, err)
-	}
-
-	base := packPrefix + hash.String()
+	cleanErr := d.cleanPackList()
 	_, listed, err := d.scanPacks()
 	if err != nil {
-		errs = append(errs, err)
-		return errors.Join(errs...)
+		return errors.Join(cleanErr, err)
 	}
-	// While the pack stays readable under another name, whatever is left of
-	// pack-<hash> is an orphan, and files missing from it are not an error.
-	storedElsewhere := slices.ContainsFunc(listed[hash], func(b string) bool { return b != base })
-
-	packPath := d.packFilePath(base, packExt)
-	fi, err := d.fs.Stat(packPath)
-	if storedElsewhere && os.IsNotExist(err) {
-		return errors.Join(errs...)
+	bases := listed[hash]
+	if len(bases) == 0 {
+		return errors.Join(cleanErr, ErrPackfileNotFound)
 	}
-
-	if !t.IsZero() {
-		if err != nil {
-			errs = append(errs, err)
-			return errors.Join(errs...)
+	errs := []error{cleanErr}
+	canonical := packPrefix + hash.String()
+	for _, base := range bases {
+		if base == "loose-"+hash.String() {
+			continue
 		}
-		// too new, skip deletion.
-		if !fi.ModTime().Before(t) {
-			return errors.Join(errs...)
-		}
+		errs = append(errs, d.deletePack(base, t, len(bases) > 1))
 	}
-
-	// The pack goes first, because the .promisor may only outlive it, never the
-	// other way round. A marker removed while its pack is still readable turns
-	// every object the promisor remote withheld into what git reports as a
-	// broken link, so on a removal that leaves the pack behind the marker stays
-	// too. An already-absent pack is a different matter: the marker is then an
-	// orphan vouching for nothing, and goes.
-	packGone := true
-	if err := d.fs.Remove(packPath); err != nil {
-		if !os.IsNotExist(err) {
-			packGone = false
-			errs = append(errs, err)
-		} else if !storedElsewhere {
+	// A previous deletion may have left an unindexed canonical copy.
+	// Its name alone is not proof that it belongs to this pack.
+	if !slices.Contains(bases, canonical) {
+		sum, err := d.packTrailer(canonical, packExt)
+		if err == nil && sum == hash {
+			errs = append(errs, d.deletePack(canonical, t, true))
+		} else if err != nil && !os.IsNotExist(err) {
 			errs = append(errs, err)
 		}
 	}
 
-	siblings := []string{idxExt, revExt}
-	if packGone {
-		siblings = append(siblings, promisorExt)
-	}
-
-	for _, ext := range siblings {
-		if err := d.fs.Remove(d.packFilePath(base, ext)); err != nil {
-			if (storedElsewhere || ext == revExt || ext == promisorExt) && os.IsNotExist(err) {
-				continue
-			}
-			errs = append(errs, err)
-		}
-	}
-
-	// A reader may have recorded pack-<hash> since cleanPackList dropped the
+	// A reader may have recorded a base since cleanPackList dropped the
 	// records above.
 	d.foundBasesMu.Lock()
 	delete(d.foundBases, hash)
@@ -1139,6 +1100,58 @@ func (d *DotGit) DeleteOldObjectPackAndIndex(hash plumbing.Hash, t time.Time) er
 			errs = append(errs, err)
 		}
 	}
+	return errors.Join(errs...)
+}
+
+func (d *DotGit) deletePack(base string, t time.Time, storedElsewhere bool) error {
+	if _, err := d.fs.Lstat(d.packFilePath(base, ".keep")); !os.IsNotExist(err) {
+		return err
+	}
+	packPath := d.packFilePath(base, packExt)
+	if !t.IsZero() {
+		fi, err := d.fs.Stat(packPath)
+		if storedElsewhere && os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !fi.ModTime().Before(t) {
+			return nil
+		}
+	}
+
+	var errs []error
+	// The pack goes first, because the .promisor may only outlive it, never the
+	// other way round. A marker removed while its pack is still readable turns
+	// every object the promisor remote withheld into what git reports as a
+	// broken link, so on a removal that leaves the pack behind the marker stays
+	// too. An already-absent pack is a different matter: the marker is then an
+	// orphan vouching for nothing, and goes.
+	packGone := true
+	if err := d.fs.Remove(packPath); err != nil {
+		if !os.IsNotExist(err) {
+			packGone = false
+			errs = append(errs, err)
+		} else if !storedElsewhere {
+			errs = append(errs, err)
+		}
+	}
+
+	siblings := []string{idxExt, revExt, ".bitmap", ".mtimes"}
+	if packGone {
+		siblings = append(siblings, promisorExt)
+	}
+
+	for _, ext := range siblings {
+		if err := d.fs.Remove(d.packFilePath(base, ext)); err != nil {
+			if (storedElsewhere || ext != idxExt) && os.IsNotExist(err) {
+				continue
+			}
+			errs = append(errs, err)
+		}
+	}
+
 	return errors.Join(errs...)
 }
 
