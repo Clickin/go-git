@@ -1,6 +1,7 @@
 package packfile
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/stretchr/testify/suite"
@@ -234,6 +235,119 @@ func (s *DeltaSelectorSuite) TestObjectsToPack() {
 	s.Equal(s.store.Objects[s.hashes["target"]], otp[1].Original)
 	s.False(otp[1].IsDelta())
 	s.Equal(0, otp[1].Depth)
+}
+
+func (s *DeltaSelectorSuite) TestWalkReleasesFirstDelta() {
+	base := newObjectToPack(s.store.Objects[s.hashes["target"]])
+	original := s.store.Objects[s.hashes["o1"]]
+	delta, err := GetDelta(base.Object, original)
+	s.Require().NoError(err)
+	first := newDeltaObjectToPack(base, original, delta)
+	second := newObjectToPack(s.store.Objects[s.hashes["o2"]])
+	third := newObjectToPack(s.store.Objects[s.hashes["o3"]])
+
+	s.Require().NoError(s.ds.walk([]*ObjectToPack{first, second, third}, 2))
+	s.Nil(first.Original, "entry zero has left the window")
+	s.Equal(original.Hash(), first.Hash())
+	s.Same(second, third.Base)
+}
+
+func (s *DeltaSelectorSuite) TestBigFileThreshold() {
+	hashes := []plumbing.Hash{s.hashes["o1"], s.hashes["o2"], s.hashes["o3"]}
+	s.ds.BigFileThreshold = 1500
+	objects, err := s.ds.ObjectsToPack(hashes, 10)
+	s.Require().NoError(err)
+	s.False(objects[1].IsDelta(), "the 2000-byte object must not be a base")
+	s.Same(objects[1], objects[2].Base, "the 1500-byte object is eligible")
+
+	s.ds.BigFileThreshold = 1499
+	objects, err = s.ds.ObjectsToPack(hashes, 10)
+	s.Require().NoError(err)
+	s.False(objects[1].IsDelta(), "the 1500-byte target is now too large")
+	s.False(objects[2].IsDelta(), "no eligible base remains")
+}
+
+func (s *DeltaSelectorSuite) TestWindowMemory() {
+	other := newObject(plumbing.BlobObject, bytes.Repeat([]byte("x"), 1800))
+	h, err := s.store.SetEncodedObject(other)
+	s.Require().NoError(err)
+	hashes := []plumbing.Hash{
+		s.hashes["o1"], h, s.hashes["o2"], s.hashes["o3"],
+		s.hashes["smallBase"], s.hashes["smallTarget"],
+	}
+	objects, err := s.ds.ObjectsToPack(hashes, 10)
+	s.Require().NoError(err)
+	s.Same(objects[0], objects[2].Base)
+
+	for _, limit := range []uint64{2000 + 1800, 1} {
+		s.ds.WindowMemory = limit
+		objects, err = s.ds.ObjectsToPack(hashes, 10)
+		s.Require().NoError(err)
+		s.False(objects[2].IsDelta(), "limit %d: the oldest base and its index must be evicted", limit)
+		s.Same(objects[2], objects[3].Base, "limit %d: the newest base must remain", limit)
+	}
+	s.Nil(objects[3].Original, "evicted deltas release their originals")
+	s.Equal(s.hashes["o3"], objects[3].Hash())
+}
+
+func (s *DeltaSelectorSuite) TestWindowMemoryRespectsWindowCount() {
+	s.ds.WindowMemory = 1
+	hashes := []plumbing.Hash{s.hashes["o1"], s.hashes["o2"]}
+	objects, err := s.ds.ObjectsToPack(hashes, 1)
+	s.Require().NoError(err)
+	s.False(objects[1].IsDelta(), "the target occupies the only window slot")
+}
+
+func BenchmarkDeltaSelector(b *testing.B) {
+	const size = 1 << 20
+	store := memory.NewStorage()
+	hashes := make([]plumbing.Hash, 12)
+	for i := range hashes {
+		obj := newObject(plumbing.BlobObject, bytes.Repeat([]byte{byte(i)}, size))
+		h, err := store.SetEncodedObject(obj)
+		if err != nil {
+			b.Fatal(err)
+		}
+		hashes[i] = h
+	}
+
+	for _, tc := range []struct {
+		name      string
+		threshold uint64
+		budget    uint64
+	}{
+		{name: "Default"},
+		{name: "WindowMemory", budget: 2 * size},
+		{name: "BigFileThreshold", threshold: size / 2},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			ds := NewDeltaSelector(store)
+			ds.BigFileThreshold = tc.threshold
+			ds.WindowMemory = tc.budget
+			for b.Loop() {
+				if _, err := ds.ObjectsToPack(hashes, 10); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func (s *DeltaSelectorSuite) TestDefaultDeltaPack() {
+	s.Zero(s.ds.BigFileThreshold)
+	s.Zero(s.ds.WindowMemory)
+	hashes := []plumbing.Hash{s.hashes["o1"], s.hashes["o2"]}
+	base := newObjectToPack(s.store.Objects[hashes[0]])
+	target := s.store.Objects[hashes[1]]
+	delta, err := GetDelta(base.Object, target)
+	s.Require().NoError(err)
+	selection := fixedSelector{objects: []*ObjectToPack{base, newDeltaObjectToPack(base, target, delta)}}
+	var want, got bytes.Buffer
+	_, err = NewEncoder(&want, s.store, false, WithObjectSelector(selection)).Encode(hashes, 10)
+	s.Require().NoError(err)
+	_, err = NewEncoder(&got, s.store, false).Encode(hashes, 10)
+	s.Require().NoError(err)
+	s.Equal(want.Bytes(), got.Bytes())
 }
 
 func (s *DeltaSelectorSuite) TestMaxDepth() {
