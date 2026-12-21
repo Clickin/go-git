@@ -1978,11 +1978,7 @@ func testObjectPacks(s *SuiteDotGit, fs billy.Filesystem, dir *DotGit, f *fixtur
 		"pack-DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
 		"pack-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
 	} {
-		for _, ext := range []string{packExt, idxExt} {
-			file, err := fs.Create("objects/pack/" + base + ext)
-			s.Require().NoError(err)
-			s.Require().NoError(file.Close())
-		}
+		writeNamedPack(s.T(), fs, f, base, packExt, idxExt)
 	}
 
 	hashes, err := dir.ObjectPacks()
@@ -2060,7 +2056,7 @@ func TestOpenPackRevIgnoreReverseIndex(t *testing.T) {
 
 	// Overwrite the .rev with garbage.
 	revPath := fmt.Sprintf("objects/pack/pack-%s.rev", h)
-	corruptRevFile(t, fs, revPath, []byte("corrupt rev data"))
+	overwritePackFile(t, fs, revPath, []byte("corrupt rev data"))
 
 	rev, err := dot.OpenPackRev(h)
 	require.NoError(t, err)
@@ -2209,9 +2205,9 @@ func createPackWithRev(t *testing.T, opts Options) (*DotGit, plumbing.Hash, bill
 	return dot, h, fs
 }
 
-// corruptRevFile overwrites the file at path with the given data,
+// overwritePackFile overwrites the file at path with the given data,
 // handling the read-only permissions set by fixPermissions.
-func corruptRevFile(t *testing.T, fs billy.Filesystem, path string, data []byte) {
+func overwritePackFile(t *testing.T, fs billy.Filesystem, path string, data []byte) {
 	t.Helper()
 	if chmodFS, ok := fs.(billy.Chmod); ok {
 		require.NoError(t, chmodFS.Chmod(path, 0o644))

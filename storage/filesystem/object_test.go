@@ -459,7 +459,7 @@ func (s *FsSuite) TestPackfileIter() {
 	for _, f := range fixtures.ByTag(".git") {
 		fs, err := f.DotGit()
 		s.Require().NoError(err)
-		dg := dotgit.New(fs)
+		dg := dotgit.NewWithOptions(fs, dotgit.Options{ObjectFormat: formatcfg.ObjectFormat(f.ObjectFormat)})
 		objectIDSize := objectIDSizeFromFormat(f.ObjectFormat)
 
 		for _, t := range objectTypes {
@@ -524,7 +524,7 @@ func (s *FsSuite) TestPackfileReindex() {
 	s.Require().NoError(err)
 	packFilename := packFixture.PackfileHash
 	testObjectHash := plumbing.NewHash("a771b1e94141480861332fd0e4684d33071306c6") // this is an object we know exists in the standalone packfile
-	for _, f := range fixtures.ByTag(".git") {
+	for _, f := range fixtures.ByTag(".git").ByObjectFormat(packFixture.ObjectFormat) {
 		fs, err := f.DotGit()
 		s.Require().NoError(err)
 		storer := NewStorage(fs, cache.NewObjectLRUDefault())
@@ -543,7 +543,7 @@ func (s *FsSuite) TestPackfileReindex() {
 		_, err = storer.EncodedObject(plumbing.CommitObject, testObjectHash)
 		s.ErrorIs(err, plumbing.ErrObjectNotFound)
 
-		storer.Reindex() // actually reindex
+		s.Require().NoError(storer.Reindex())
 
 		// Now check that the test object can be retrieved
 		_, err = storer.EncodedObject(plumbing.CommitObject, testObjectHash)
@@ -655,7 +655,7 @@ func BenchmarkPackfileIter(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			dg := dotgit.New(fs)
+			dg := dotgit.NewWithOptions(fs, dotgit.Options{ObjectFormat: formatcfg.ObjectFormat(f.ObjectFormat)})
 
 			for i := 0; i < b.N; i++ {
 				for _, t := range objectTypes {
@@ -703,7 +703,7 @@ func BenchmarkPackfileIterReadContent(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			dg := dotgit.New(fs)
+			dg := dotgit.NewWithOptions(fs, dotgit.Options{ObjectFormat: formatcfg.ObjectFormat(f.ObjectFormat)})
 
 			for i := 0; i < b.N; i++ {
 				for _, t := range objectTypes {

@@ -15,9 +15,7 @@ type PackHandle interface {
 	// OpenRandomReader returns a fresh random-access cursor over
 	// the .pack file. The cursor is closed by the caller.
 	OpenRandomReader() (RandomReader, error)
-	// PackHash returns the .pack file's trailing checksum, which
-	// by canonical-Git construction equals the pack's identity
-	// hash (the hex in pack-<hash>.pack).
+	// PackHash returns the .pack file's trailing checksum, independent of its name.
 	PackHash() (plumbing.Hash, error)
 }
 

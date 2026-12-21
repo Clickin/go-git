@@ -225,7 +225,10 @@ func (s *Storage) SetObjectFormat(of formatcfg.ObjectFormat) error {
 	// Presently, storage only supports a single object format at a
 	// time. Changing the format of an existing (and populated) object
 	// storage is yet to be supported.
-	packs, _ := s.dir.ObjectPacks()
+	packs, err := s.dir.ObjectPacks()
+	if err != nil {
+		return err
+	}
 	if len(packs) > 0 {
 		return errors.New("cannot change object format of existing object storage")
 	}

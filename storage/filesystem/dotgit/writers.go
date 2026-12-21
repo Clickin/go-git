@@ -201,8 +201,6 @@ func (w *PackWriter) clean() error {
 // [1]: https://github.com/git/git/blob/v2.54.0/builtin/index-pack.c#L1606-L1638
 // [2]: https://github.com/git/git/blob/v2.54.0/object-file.c#L589-L640
 func (w *PackWriter) save() (err error) {
-	base := w.fs.Join(objectsPath, packPath, fmt.Sprintf("pack-%s", w.checksum))
-
 	h := githash.New(crypto.SHA1)
 	if w.checksum.Size() == crypto.SHA256.Size() {
 		h = githash.New(crypto.SHA256)
@@ -340,6 +338,20 @@ func (w *PackWriter) save() (err error) {
 			return "", err
 		}
 		return f.Name(), f.Close()
+	}
+
+	base := w.fs.Join(objectsPath, packPath, packPrefix+w.checksum.String())
+	// Reuse a renamed pack rather than creating a second copy with
+	// potentially different promisor markers.
+	if _, err := w.fs.Lstat(base + packExt); os.IsNotExist(err) {
+		dir := NewWithOptions(w.fs, Options{ObjectFormat: w.format, ExclusiveAccess: true})
+		_, bases, err := dir.scanPacks()
+		if err != nil {
+			return err
+		}
+		if names := bases[w.checksum]; len(names) != 0 {
+			base = dir.packFilePath(names[0], "")
+		}
 	}
 
 	idxPath := base + ".idx"
