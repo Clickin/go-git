@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -15,7 +16,9 @@ import (
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/cache"
 	"github.com/go-git/go-git/v6/plumbing/filemode"
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/format/packfile"
+	"github.com/go-git/go-git/v6/plumbing/format/revfile"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/plumbing/protocol"
 	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
@@ -138,7 +141,7 @@ func TestReceiveQuarantine(t *testing.T) {
 	src := memory.NewStorage()
 	id := seedObject(t, src, "test")
 	var pack bytes.Buffer
-	_, err := packfile.NewEncoder(&pack, src, false).Encode([]plumbing.Hash{id}, 0)
+	sum, err := packfile.NewEncoder(&pack, src, false).Encode([]plumbing.Hash{id}, 0)
 	require.NoError(t, err)
 	cmd := &packp.Command{Name: "refs/tags/new", New: id}
 	for _, deny := range []bool{true, false} {
@@ -168,8 +171,52 @@ func TestReceiveQuarantine(t *testing.T) {
 			fresh := filesystem.NewStorage(osfs.New(q.GitDir), cache.NewObjectLRUDefault())
 			defer fresh.Close()
 			require.NoError(t, fresh.HasEncodedObject(id))
+			base := filepath.Join(q.GitDir, "objects", "pack", "pack-"+sum.String())
+			for _, ext := range []string{".pack", ".rev", ".idx"} {
+				require.FileExists(t, base+ext)
+			}
 			require.Contains(t, out.String(), "ok refs/tags/new")
 		}
+	}
+}
+
+func TestQuarantineReverseIndex(t *testing.T) {
+	for _, format := range []formatcfg.ObjectFormat{formatcfg.SHA1, formatcfg.SHA256} {
+		t.Run(string(format), func(t *testing.T) {
+			src := memory.NewStorage(memory.WithObjectFormat(format))
+			ids := []plumbing.Hash{seedObject(t, src, "one"), seedObject(t, src, "two")}
+			var pack bytes.Buffer
+			sum, err := packfile.NewEncoder(&pack, src, false).Encode(ids, 0)
+			require.NoError(t, err)
+			q := &ReceiveQuarantine{GitDir: t.TempDir(), Dir: t.TempDir()}
+			st, _, err := q.unpack(t.Context(), memory.NewStorage(memory.WithObjectFormat(format)), &pack)
+			require.NoError(t, err)
+			require.NoError(t, st.objects.Close())
+			require.NoError(t, q.migrate(false))
+			base := filepath.Join(q.GitDir, "objects", "pack", "pack-"+sum.String())
+			data, err := os.ReadFile(base + ".rev")
+			require.NoError(t, err)
+			positions := make(chan uint32, len(ids))
+			require.NoError(t, revfile.Decode(bytes.NewReader(data), int64(len(ids)), sum, positions))
+			require.Len(t, positions, len(ids))
+			if git, err := exec.LookPath("git"); err == nil {
+				dir := t.TempDir()
+				run := func(args ...string) {
+					t.Helper()
+					cmd := exec.CommandContext(t.Context(), git, args...)
+					cmd.Dir = dir
+					out, err := cmd.CombinedOutput()
+					require.NoError(t, err, "%s", out)
+				}
+				run("init", "--bare", "--template=", "--object-format="+string(format))
+				run("verify-pack", base+".idx")
+				require.NoError(t, os.Link(base+".pack", filepath.Join(dir, "oracle.pack")))
+				run("index-pack", "--rev-index", "oracle.pack")
+				want, err := os.ReadFile(filepath.Join(dir, "oracle.rev"))
+				require.NoError(t, err)
+				require.Equal(t, want, data)
+			}
+		})
 	}
 }
 
@@ -224,6 +271,24 @@ func TestReceiveHiddenRefs(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestQuarantineMigrationOrder(t *testing.T) {
+	q := &ReceiveQuarantine{GitDir: t.TempDir(), Dir: t.TempDir()}
+	base := filepath.Join(q.Dir, "objects", "pack", "incoming")
+	target := filepath.Join(q.GitDir, "objects", "pack", "incoming")
+	// Stop migration at the reverse index in each direction.
+	require.NoError(t, os.MkdirAll(base+".rev", 0700))
+	require.NoError(t, os.WriteFile(base+".pack", nil, 0600))
+	require.NoError(t, os.WriteFile(base+".idx", nil, 0600))
+	require.ErrorContains(t, q.migrate(false), "invalid quarantine file")
+	require.FileExists(t, target+".pack")
+	require.NoFileExists(t, target+".idx")
+
+	require.NoError(t, os.Link(base+".idx", target+".idx"))
+	require.ErrorContains(t, q.migrate(true), "invalid quarantine file")
+	require.NoFileExists(t, target+".idx")
+	require.FileExists(t, target+".pack")
+}
+
 func TestRecoverPartialPublication(t *testing.T) {
 	q := &ReceiveQuarantine{GitDir: t.TempDir(), Dir: t.TempDir()}
 	dst := filesystem.NewStorage(osfs.New(q.GitDir), cache.NewObjectLRUDefault())
@@ -236,16 +301,38 @@ func TestRecoverPartialPublication(t *testing.T) {
 	require.NoError(t, dst.SetReference(plumbing.NewHashReference(a, next)))
 	dir := filepath.Join(q.Dir, "objects", "pack")
 	require.NoError(t, os.MkdirAll(dir, 0700))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "incoming.pack"), []byte("data"), 0600))
+	target := filepath.Join(q.GitDir, "objects", "pack")
+	require.NoError(t, os.MkdirAll(target, 0700))
+	exts := []string{".pack", ".rev", ".idx"}
+	for _, ext := range exts {
+		for _, name := range []string{"incoming", "existing", "partial", "stale"} {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name+ext), []byte("data"), 0600))
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(target, "existing"+ext), []byte("original"), 0600))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(target, "stale.rev"), []byte("original"), 0600))
 	loose := filepath.Join("objects", next.String()[:2], next.String()[2:])
 	require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(q.Dir, loose)), 0700))
 	require.NoError(t, os.WriteFile(filepath.Join(q.Dir, loose), []byte("already present"), 0600))
 	require.NoError(t, q.migrate(false))
+	for _, ext := range exts {
+		require.FileExists(t, filepath.Join(target, "incoming"+ext))
+	}
+	require.NoError(t, os.Remove(filepath.Join(target, "partial.idx")))
 	require.NoError(t, q.Recover(dst))
 	require.NoError(t, q.Recover(dst))
 	ref, err := dst.Reference(a)
 	require.NoError(t, err)
 	require.Equal(t, old, ref.Hash())
-	require.NoFileExists(t, filepath.Join(q.GitDir, "objects", "pack", "incoming.pack"))
+	for _, ext := range exts {
+		require.NoFileExists(t, filepath.Join(target, "incoming"+ext))
+		require.NoFileExists(t, filepath.Join(target, "partial"+ext))
+		data, err := os.ReadFile(filepath.Join(target, "existing"+ext))
+		require.NoError(t, err)
+		require.Equal(t, "original", string(data))
+	}
+	data, err := os.ReadFile(filepath.Join(target, "stale.rev"))
+	require.NoError(t, err)
+	require.Equal(t, "original", string(data))
 	require.FileExists(t, filepath.Join(q.GitDir, loose))
 }

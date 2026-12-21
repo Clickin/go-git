@@ -50,6 +50,7 @@ func TestRepackOracle(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 	git("", "init", "--bare", "--template=", "-b", "main")
+	git("", "config", "pack.writeReverseIndex", "true")
 	tree := git("", "mktree")
 	commit := func(msg string) string { return git(msg, "commit-tree", tree) }
 	main := commit("main")
@@ -89,6 +90,10 @@ func TestRepackOracle(t *testing.T) {
 			}
 		}
 	}
+	oldRev := filepath.Join(dir, "objects", "pack", "renamed.rev")
+	if _, err := os.Stat(oldRev); err != nil {
+		t.Fatal(err)
+	}
 	git("", "update-ref", "--no-deref", "HEAD", commit("detached"))
 	logTip := commit("reflog")
 	git("", "update-ref", "--create-reflog", "refs/heads/log", logTip)
@@ -126,6 +131,14 @@ func TestRepackOracle(t *testing.T) {
 		t.Fatalf("interruption: %s %v %v", out, err, packs())
 	}
 	verify := func() {
+		for _, pack := range packs() {
+			base := strings.TrimSuffix(pack, ".pack")
+			if _, err := os.Stat(base + ".rev"); err != nil {
+				t.Fatal(err)
+			}
+			git("", "verify-pack", base+".idx")
+			git("", "index-pack", "--verify", "--rev-index", pack)
+		}
 		git("", "fsck", "--strict", "--no-dangling")
 		if !slices.Equal(before, reachable()) {
 			t.Fatal("reachable set changed")
@@ -141,6 +154,9 @@ func TestRepackOracle(t *testing.T) {
 	verify()
 	if len(packs()) != 2 {
 		t.Fatal(packs())
+	}
+	if _, err := os.Stat(oldRev); !os.IsNotExist(err) {
+		t.Fatalf("obsolete reverse index: %v", err)
 	}
 	after, err := os.Stat(kept)
 	if err != nil || !os.SameFile(info, after) {

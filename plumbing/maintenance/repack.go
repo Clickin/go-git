@@ -11,6 +11,7 @@ import (
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/format/idxfile"
 	"github.com/go-git/go-git/v6/plumbing/format/packfile"
+	"github.com/go-git/go-git/v6/plumbing/format/revfile"
 	"github.com/go-git/go-git/v6/plumbing/hash"
 	"github.com/go-git/go-git/v6/storage/filesystem"
 )
@@ -175,7 +176,20 @@ func publish(ctx context.Context, src *filesystem.Storage, dir string, ids []plu
 	if err = buf.Flush(); err != nil {
 		return "", err
 	}
-	for _, f := range []*os.File{pack, ix} {
+	rev, err := os.CreateTemp(packdir, "tmp_rev_")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(rev.Name())
+	defer rev.Close()
+	buf.Reset(rev)
+	if err = revfile.Encode(buf, h, idx); err != nil {
+		return "", err
+	}
+	if err = buf.Flush(); err != nil {
+		return "", err
+	}
+	for _, f := range []*os.File{pack, rev, ix} {
 		if err = f.Sync(); err != nil {
 			return "", err
 		}
@@ -187,6 +201,9 @@ func publish(ctx context.Context, src *filesystem.Storage, dir string, ids []plu
 		return "", err
 	}
 	if err = os.Rename(pack.Name(), stem+".pack"); err != nil {
+		return "", err
+	}
+	if err = os.Rename(rev.Name(), stem+".rev"); err != nil {
 		return "", err
 	}
 	if err = os.Rename(ix.Name(), stem+".idx"); err != nil {

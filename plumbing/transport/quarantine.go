@@ -14,6 +14,7 @@ import (
 	"github.com/go-git/go-git/v6/plumbing/cache"
 	"github.com/go-git/go-git/v6/plumbing/format/idxfile"
 	"github.com/go-git/go-git/v6/plumbing/format/packfile"
+	"github.com/go-git/go-git/v6/plumbing/format/revfile"
 	"github.com/go-git/go-git/v6/plumbing/hash"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
 	"github.com/go-git/go-git/v6/plumbing/storer"
@@ -117,6 +118,14 @@ func (q *ReceiveQuarantine) unpack(ctx context.Context, st storage.Storer, r io.
 		if err != nil {
 			return nil, nil, err
 		}
+		rev, err := os.Create(base + ".rev")
+		if err != nil {
+			return nil, nil, err
+		}
+		if err = errors.Join(revfile.Encode(rev, h, idx), rev.Close()); err != nil {
+			return nil, nil, err
+		}
+		h.Reset()
 		file, err := os.Create(base + ".idx")
 		if err != nil {
 			return nil, nil, err
@@ -190,13 +199,19 @@ func (q *ReceiveQuarantine) migrate(rollback bool) error {
 		if err != nil {
 			return err
 		}
-		// ReadDir sorts .idx before .pack. Publish in reverse; undo index first.
-		if !rollback {
-			slices.Reverse(files)
+		// The index makes a pack visible: publish it last and retire it first.
+		order := []string{".pack", ".rev", ".idx"}
+		if dir.Name() == "pack" {
+			if rollback {
+				slices.Reverse(order)
+			}
+			slices.SortStableFunc(files, func(a, b os.DirEntry) int {
+				return slices.Index(order, filepath.Ext(a.Name())) - slices.Index(order, filepath.Ext(b.Name()))
+			})
 		}
 		for _, file := range files {
 			if dir.Name() == "pack" {
-				if ext := filepath.Ext(file.Name()); ext != ".pack" && ext != ".idx" {
+				if !slices.Contains(order, filepath.Ext(file.Name())) {
 					continue
 				}
 			} else if !plumbing.IsHash(dir.Name() + file.Name()) {
