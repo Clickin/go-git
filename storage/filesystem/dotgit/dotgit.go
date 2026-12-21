@@ -883,9 +883,13 @@ func (d *DotGit) generateInMemoryRev(h plumbing.Hash) (idxfile.ReadAtCloser, err
 		return nil, fmt.Errorf("cannot decode idx for in-memory rev generation: %w", err)
 	}
 
-	hasher.Reset()
-
+	count, err := idx.Count()
+	if err != nil {
+		return nil, err
+	}
 	var buf bytes.Buffer
+	// RIDX header, one position per object, pack and reverse index checksums.
+	buf.Grow(12 + 4*int(count) + 2*hasher.Size())
 	if err := revfile.Encode(&buf, hasher, idx); err != nil {
 		return nil, fmt.Errorf("cannot encode in-memory rev: %w", err)
 	}

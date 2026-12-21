@@ -3,6 +3,8 @@ package revfile
 import (
 	"bytes"
 	"crypto"
+	"encoding/hex"
+	"fmt"
 	"io"
 	"testing"
 
@@ -10,9 +12,29 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/format/idxfile"
 	"github.com/go-git/go-git/v6/plumbing/hash"
 )
+
+func BenchmarkEncode(b *testing.B) {
+	var w idxfile.Writer
+	for i := range 10000 {
+		h := plumbing.NewHash(fmt.Sprintf("%08x%032x", uint32(i+1)*2654435761, 0))
+		w.Add(h, uint64(12+i*100), 0)
+	}
+	require.NoError(b, w.OnFooter(plumbing.ZeroHash))
+	idx, err := w.Index()
+	require.NoError(b, err)
+
+	h := hash.New(crypto.SHA1)
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := Encode(io.Discard, h, idx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
 
 func TestEncode(t *testing.T) {
 	t.Parallel()
@@ -73,6 +95,88 @@ func TestEncode(t *testing.T) {
 				assert.Equal(t, content, tc.writer.Bytes())
 			}
 		})
+	}
+}
+
+func TestEncodeGitReverseIndex(t *testing.T) {
+	t.Parallel()
+
+	// git index-pack --rev-index on empty packs and packs of blobs "1\n", "2\n", "3\n".
+	// Widening offsets without changing their order must produce the same .rev.
+	for _, tc := range []struct {
+		name             string
+		algorithm        crypto.Hash
+		offsets          []uint64
+		headerAndEntries string
+		pack             string
+		checksum         string
+	}{
+		{
+			"empty SHA-1", crypto.SHA1, nil,
+			"524944580000000100000001",
+			"029d08823bd8a8eab510ad6ac75c823cfd3ed31e",
+			"40b9592f994ac6cb65e6dc8dc37ffcb9eb85f473",
+		},
+		{
+			"empty SHA-256", crypto.SHA256, nil,
+			"524944580000000100000002",
+			"7ed890d8a45760f3eecf73045b1d1047085af4776dc683d78eac82203df1993f",
+			"efb3fa70851f2ab4a4d5561a112bc11d790be4af0e85da8d566f802c7a5e2e15",
+		},
+		{
+			"large offsets SHA-1", crypto.SHA1, []uint64{1 << 32, 1 << 31, 12},
+			"524944580000000100000001000000020000000100000000",
+			"9f52e489ab127d6df358a2f6ff8ca485b9a2ac99",
+			"0a829bcd247104cdc524bb32bc841283a115398b",
+		},
+		{
+			"large offsets SHA-256", crypto.SHA256, []uint64{1 << 31, 12, 1 << 32},
+			"524944580000000100000002000000010000000000000002",
+			"32906bd6a37fd13d899acb97a59e6c4490427181b1bb61cb00088203eb9efbdd",
+			"f7140cf9b2d179140eff2aba4e57ee008429f537d1b473bf496b0a5798325ac2",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			size := tc.algorithm.Size()
+			var w idxfile.Writer
+			for i, offset := range tc.offsets {
+				w.Add(plumbing.NewHash(fmt.Sprintf("%0*x", 2*size, i+1)), offset, 0)
+			}
+			require.NoError(t, w.OnFooter(plumbing.NewHash(tc.pack)))
+			idx, err := w.Index()
+			require.NoError(t, err)
+
+			var buf bytes.Buffer
+			require.NoError(t, Encode(&buf, hash.New(tc.algorithm), idx))
+			require.Equal(t, tc.headerAndEntries+tc.pack+tc.checksum, hex.EncodeToString(buf.Bytes()))
+
+			if len(idx.Offset64) != 0 {
+				idx.Offset64 = idx.Offset64[:15]
+				require.ErrorIs(t, Encode(io.Discard, hash.New(tc.algorithm), idx), idxfile.ErrMalformedIdxFile)
+			}
+		})
+	}
+}
+
+func TestEncodeMultipleChunks(t *testing.T) {
+	t.Parallel()
+
+	const count = 1025
+	var w idxfile.Writer
+	for i := range count {
+		w.Add(plumbing.NewHash(fmt.Sprintf("%040x", i+1)), uint64(12+count-i), 0)
+	}
+	require.NoError(t, w.OnFooter(plumbing.ZeroHash))
+	idx, err := w.Index()
+	require.NoError(t, err)
+
+	var buf bytes.Buffer
+	require.NoError(t, Encode(&buf, hash.New(crypto.SHA1), idx))
+	positions := make(chan uint32, count)
+	require.NoError(t, Decode(&buf, count, idx.PackfileChecksum, positions))
+	require.Len(t, positions, count)
+	for i := range count {
+		require.Equal(t, uint32(count-1-i), <-positions)
 	}
 }
 

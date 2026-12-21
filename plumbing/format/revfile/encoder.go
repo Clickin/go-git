@@ -1,15 +1,17 @@
 package revfile
 
 import (
+	"cmp"
 	"crypto"
+	"encoding/binary"
 	"fmt"
 	"hash"
 	"io"
 	"reflect"
+	"slices"
 
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/format/idxfile"
-	"github.com/go-git/go-git/v6/utils/binary"
 )
 
 // encoder is the internal state for encoding a rev file.
@@ -18,8 +20,14 @@ type encoder struct {
 	writer io.Writer
 	hash   hash.Hash
 
-	entries      []uint32
+	buf          []byte
+	entries      []offsetEntry
 	packChecksum plumbing.Hash
+}
+
+type offsetEntry struct {
+	offset uint64
+	pos    uint32
 }
 
 // stateFnEncode defines each individual state within the state machine that
@@ -73,45 +81,40 @@ func (e *encoder) buildReverseIndex(idx *idxfile.MemoryIndex) error {
 		return err
 	}
 
-	offsetToPos := make(map[uint64]uint32, count)
-	entries, err := idx.Entries()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = entries.Close() }()
-
+	e.entries = make([]offsetEntry, count)
 	var pos uint32
-	for {
-		entry, err := entries.Next()
-		if err == io.EOF {
-			break
+	for fan, end := range idx.Fanout {
+		if end == pos {
+			continue
 		}
-		if err != nil {
-			return err
+		bucket := idx.FanoutMapping[fan]
+		if end < pos || int64(end) > count || bucket < 0 || bucket >= len(idx.Offset32) {
+			return idxfile.ErrMalformedIdxFile
 		}
-		offsetToPos[entry.Offset] = pos
-		pos++
+		offsets := idx.Offset32[bucket]
+		if uint64(len(offsets)) < 4*uint64(end-pos) {
+			return idxfile.ErrMalformedIdxFile
+		}
+		for ; pos < end; pos++ {
+			offset := uint64(binary.BigEndian.Uint32(offsets))
+			offsets = offsets[4:]
+			// The high bit marks an index into the 64-bit offset table.
+			const largeOffset = 1 << 31
+			if offset&largeOffset != 0 {
+				start := (offset &^ largeOffset) * 8
+				if start+8 > uint64(len(idx.Offset64)) {
+					return fmt.Errorf("%w: offset64 index out of range", idxfile.ErrMalformedIdxFile)
+				}
+				offset = binary.BigEndian.Uint64(idx.Offset64[start:])
+			}
+			e.entries[pos] = offsetEntry{offset: offset, pos: pos}
+		}
 	}
+	slices.SortFunc(e.entries, func(a, b offsetEntry) int {
+		return cmp.Compare(a.offset, b.offset)
+	})
 
-	entriesByOffset, err := idx.EntriesByOffset()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = entriesByOffset.Close() }()
-
-	// Build the reverse index array
-	e.entries = make([]uint32, 0, count)
-	for {
-		entry, err := entriesByOffset.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		e.entries = append(e.entries, offsetToPos[entry.Offset])
-	}
-
+	e.buf = make([]byte, 4*max(1, min(len(e.entries), 1024)))
 	e.packChecksum = idx.PackfileChecksum
 	return nil
 }
@@ -131,7 +134,8 @@ func writeHeader(e *encoder) (stateFnEncode, error) {
 }
 
 func writeVersion(e *encoder) (stateFnEncode, error) {
-	err := binary.WriteUint32(io.MultiWriter(e.hash, e.writer), uint32(VersionSupported))
+	binary.BigEndian.PutUint32(e.buf, VersionSupported)
+	_, err := io.MultiWriter(e.hash, e.writer).Write(e.buf[:4])
 	if err != nil {
 		return nil, fmt.Errorf("failed to hash version: %w", err)
 	}
@@ -145,12 +149,13 @@ func writeHashFunction(e *encoder) (stateFnEncode, error) {
 		hf = sha256Hash
 	}
 
-	err := binary.WriteUint32(e.writer, uint32(hf))
+	binary.BigEndian.PutUint32(e.buf, hf)
+	_, err := e.writer.Write(e.buf[:4])
 	if err != nil {
 		return nil, err
 	}
 
-	err = binary.Write(e.hash, hf)
+	_, err = e.hash.Write(e.buf[:4])
 	if err != nil {
 		return nil, fmt.Errorf("failed to hash function %d: %w", hf, err)
 	}
@@ -159,13 +164,16 @@ func writeHashFunction(e *encoder) (stateFnEncode, error) {
 }
 
 func writeEntries(e *encoder) (stateFnEncode, error) {
-	for _, entry := range e.entries {
-		err := binary.WriteUint32(e.writer, entry)
-		if err != nil {
+	for chunk := range slices.Chunk(e.entries, len(e.buf)/4) {
+		buf := e.buf[:4*len(chunk)]
+		for i, entry := range chunk {
+			binary.BigEndian.PutUint32(buf[4*i:], entry.pos)
+		}
+		if _, err := e.writer.Write(buf); err != nil {
 			return nil, err
 		}
 
-		err = binary.Write(e.hash, entry)
+		_, err := e.hash.Write(buf)
 		if err != nil {
 			return nil, fmt.Errorf("failed to hash entry: %w", err)
 		}

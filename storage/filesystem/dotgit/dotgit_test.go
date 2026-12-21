@@ -2087,6 +2087,32 @@ func TestOpenPackRevIgnoreReverseIndex(t *testing.T) {
 	require.NoError(t, rev.Close())
 }
 
+func BenchmarkOpenPackRevFallback(b *testing.B) {
+	f := fixtures.ByURL("https://github.com/spinnaker/spinnaker.git").ByTag("packfile").One()
+	idx, err := f.Idx()
+	require.NoError(b, err)
+	fs := memfs.New()
+	h := plumbing.NewHash(f.PackfileHash)
+	dst, err := fs.Create(fmt.Sprintf("objects/pack/pack-%s.idx", h))
+	require.NoError(b, err)
+	_, err = io.Copy(dst, idx)
+	require.NoError(b, err)
+	require.NoError(b, idx.Close())
+	require.NoError(b, dst.Close())
+
+	dot := NewWithOptions(fs, Options{ReadReverseIndex: true})
+	b.ReportAllocs()
+	for b.Loop() {
+		rev, err := dot.OpenPackRev(h)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := rev.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestOpenPackRevNoRevFileOnDisk(t *testing.T) {
 	t.Parallel()
 
