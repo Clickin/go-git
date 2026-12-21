@@ -104,6 +104,21 @@ func TestValidTreePath(t *testing.T) {
 	}
 }
 
+func TestValidArchiveEntry(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"a\tb", "a\nb", "a\rb"} {
+		assert.NoError(t, ValidArchiveEntry(name))
+		assert.ErrorIs(t, ValidTreePath(name), ErrInvalidPath)
+	}
+	for _, name := range []string{
+		"", ".", "..", "a/b", `\absolute`, `a\..\b`, ".git", `a\.git`, "git~1", ".g\u200cit",
+		"a\x00b", "a\x01b", "a\x7fb",
+	} {
+		assert.ErrorIs(t, ValidArchiveEntry(name), ErrInvalidPath, "name %q", name)
+	}
+}
+
 func TestValidSubmodulePath(t *testing.T) {
 	t.Parallel()
 

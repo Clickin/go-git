@@ -15,8 +15,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-git/go-git/v6/internal/pathutil"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/filemode"
+	"github.com/go-git/go-git/v6/plumbing/format/gitattributes"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/plumbing/storer"
 	"github.com/go-git/go-git/v6/storage"
@@ -336,43 +338,28 @@ func WriteTarArchive(st storage.Storer, w io.Writer, tree *object.Tree, commitHa
 func WriteZipArchive(st storage.Storer, w io.Writer, tree *object.Tree, commitHash *plumbing.Hash, prefix string, pathFilter []string, modTime time.Time) error {
 	zw := zip.NewWriter(w)
 
-	walker := object.NewTreeWalker(tree, true, nil)
-	defer walker.Close()
-
 	var matchedAny bool
-	for {
-		name, entry, err := walker.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-
+	err := walkZip(st, tree, nil, nil, func(name string, entry object.TreeEntry) error {
 		if len(pathFilter) > 0 && !MatchesPathFilter(name, pathFilter) {
-			continue
+			return nil
 		}
 		matchedAny = true
-
-		if entry.Mode == filemode.Dir || entry.Mode == filemode.Submodule {
-			continue
-		}
-
-		fullName := prefix + name
-		blob, err := object.GetBlob(st, entry.Hash)
-		if err != nil {
-			return err
-		}
 
 		// Extract Unix permission bits from git mode and apply default umask.
 		unixMode := int64(entry.Mode) & 0o777
 
 		fh := &zip.FileHeader{
-			Name:     fullName,
+			Name:     prefix + name,
 			Method:   zip.Deflate,
 			Modified: modTime,
 		}
 		switch entry.Mode {
+		case filemode.Dir, filemode.Submodule:
+			fh.Name += "/"
+			fh.Method = zip.Store
+			fh.SetMode(fs.ModeDir | 0o775)
+			_, err := zw.CreateHeader(fh)
+			return err
 		case filemode.Executable:
 			fh.SetMode(fs.FileMode(ApplyUmask(unixMode, true)))
 		case filemode.Symlink:
@@ -382,6 +369,10 @@ func WriteZipArchive(st storage.Storer, w io.Writer, tree *object.Tree, commitHa
 			fh.SetMode(fs.FileMode(ApplyUmask(unixMode, false)))
 		}
 
+		blob, err := object.GetBlob(st, entry.Hash)
+		if err != nil {
+			return err
+		}
 		fw, err := zw.CreateHeader(fh)
 		if err != nil {
 			return err
@@ -392,13 +383,10 @@ func WriteZipArchive(st storage.Storer, w io.Writer, tree *object.Tree, commitHa
 			return err
 		}
 		_, err = io.Copy(fw, rc)
-		closeErr := rc.Close()
-		if err != nil {
-			return err
-		}
-		if closeErr != nil {
-			return closeErr
-		}
+		return errors.Join(err, rc.Close())
+	})
+	if err != nil {
+		return err
 	}
 
 	if len(pathFilter) > 0 && !matchedAny {
@@ -414,6 +402,72 @@ func WriteZipArchive(st storage.Storer, w io.Writer, tree *object.Tree, commitHa
 	}
 
 	return zw.Close()
+}
+
+func walkZip(st storage.Storer, tree *object.Tree, dir []string, attrs []gitattributes.MatchAttribute, emit func(string, object.TreeEntry) error) error {
+	if len(dir) > 1024 {
+		return object.ErrMaxTreeDepth
+	}
+	for _, e := range tree.Entries {
+		if e.Name != ".gitattributes" || !e.Mode.IsFile() || e.Mode == filemode.Symlink {
+			continue
+		}
+		blob, err := object.GetBlob(st, e.Hash)
+		if err != nil {
+			return err
+		}
+		src, err := blob.Reader()
+		if err != nil {
+			return err
+		}
+		local, err := gitattributes.ReadAttributes(src, dir, len(dir) == 0)
+		if err = errors.Join(err, src.Close()); err != nil {
+			return err
+		}
+		// Git archive matches trailing slashes only against directories and gitlinks.
+		for i, rule := range local {
+			if name, ok := strings.CutSuffix(rule.Name, "/"); ok {
+				local[i].Pattern = gitattributes.ParsePattern(name, dir)
+			}
+		}
+		attrs = append(attrs[:len(attrs):len(attrs)], local...)
+		break
+	}
+
+	dirs := gitattributes.NewMatcher(attrs)
+	files := dirs
+	isDirOnly := func(rule gitattributes.MatchAttribute) bool { return strings.HasSuffix(rule.Name, "/") }
+	if slices.ContainsFunc(attrs, isDirOnly) {
+		files = gitattributes.NewMatcher(slices.DeleteFunc(slices.Clone(attrs), isDirOnly))
+	}
+
+	for _, e := range tree.Entries {
+		if err := pathutil.ValidArchiveEntry(e.Name); err != nil {
+			return err
+		}
+		parts := append(dir[:len(dir):len(dir)], e.Name)
+		matcher := files
+		if e.Mode == filemode.Dir || e.Mode == filemode.Submodule {
+			matcher = dirs
+		}
+		rules, _ := matcher.Match(parts, []string{"export-ignore"})
+		if ignore := rules["export-ignore"]; ignore != nil && ignore.IsSet() {
+			continue
+		}
+		if err := emit(strings.Join(parts, "/"), e); err != nil {
+			return err
+		}
+		if e.Mode == filemode.Dir {
+			sub, err := object.GetTree(st, e.Hash)
+			if err != nil {
+				return err
+			}
+			if err = walkZip(st, sub, parts, attrs, emit); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // MatchesPathFilter checks if a name matches any of the path filters.
