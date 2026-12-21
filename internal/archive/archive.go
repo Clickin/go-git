@@ -337,13 +337,22 @@ func WriteTarArchive(st storage.Storer, w io.Writer, tree *object.Tree, commitHa
 // WriteZipArchive writes a zip archive from a tree.
 func WriteZipArchive(st storage.Storer, w io.Writer, tree *object.Tree, commitHash *plumbing.Hash, prefix string, pathFilter []string, modTime time.Time) error {
 	zw := zip.NewWriter(w)
-	matchedAny := false
+
+	var matchedAny bool
 	err := walkZip(st, tree, nil, nil, func(name string, entry object.TreeEntry) error {
 		if len(pathFilter) > 0 && !MatchesPathFilter(name, pathFilter) {
 			return nil
 		}
 		matchedAny = true
-		fh := &zip.FileHeader{Name: prefix + name, Method: zip.Deflate, Modified: modTime}
+
+		// Extract Unix permission bits from git mode and apply default umask.
+		unixMode := int64(entry.Mode) & 0o777
+
+		fh := &zip.FileHeader{
+			Name:     prefix + name,
+			Method:   zip.Deflate,
+			Modified: modTime,
+		}
 		switch entry.Mode {
 		case filemode.Dir, filemode.Submodule:
 			fh.Name += "/"
@@ -351,12 +360,14 @@ func WriteZipArchive(st storage.Storer, w io.Writer, tree *object.Tree, commitHa
 			fh.SetMode(fs.ModeDir | 0o775)
 			_, err := zw.CreateHeader(fh)
 			return err
+		case filemode.Executable:
+			fh.SetMode(fs.FileMode(ApplyUmask(unixMode, true)))
 		case filemode.Symlink:
 			fh.SetMode(fs.ModeSymlink | 0o777)
-			fh.Method = zip.Store
 		default:
-			fh.SetMode(fs.FileMode(ApplyUmask(int64(entry.Mode)&0o777, entry.Mode == filemode.Executable)))
+			fh.SetMode(fs.FileMode(ApplyUmask(unixMode, false)))
 		}
+
 		blob, err := object.GetBlob(st, entry.Hash)
 		if err != nil {
 			return err
@@ -365,6 +376,7 @@ func WriteZipArchive(st storage.Storer, w io.Writer, tree *object.Tree, commitHa
 		if err != nil {
 			return err
 		}
+
 		rc, err := blob.Reader()
 		if err != nil {
 			return err
@@ -411,15 +423,32 @@ func walkZip(st storage.Storer, tree *object.Tree, dir []string, attrs []gitattr
 		if err = errors.Join(err, src.Close()); err != nil {
 			return err
 		}
-		attrs = append(attrs, local...)
+		// Git archive matches trailing slashes only against directories and gitlinks.
+		for i, rule := range local {
+			if name, ok := strings.CutSuffix(rule.Name, "/"); ok {
+				local[i].Pattern = gitattributes.ParsePattern(name, dir)
+			}
+		}
+		attrs = append(attrs[:len(attrs):len(attrs)], local...)
 		break
 	}
-	matcher := gitattributes.NewMatcher(attrs)
+
+	dirs := gitattributes.NewMatcher(attrs)
+	files := dirs
+	isDirOnly := func(rule gitattributes.MatchAttribute) bool { return strings.HasSuffix(rule.Name, "/") }
+	if slices.ContainsFunc(attrs, isDirOnly) {
+		files = gitattributes.NewMatcher(slices.DeleteFunc(slices.Clone(attrs), isDirOnly))
+	}
+
 	for _, e := range tree.Entries {
 		if err := pathutil.ValidArchiveEntry(e.Name); err != nil {
 			return err
 		}
-		parts := append(dir, e.Name)
+		parts := append(dir[:len(dir):len(dir)], e.Name)
+		matcher := files
+		if e.Mode == filemode.Dir || e.Mode == filemode.Submodule {
+			matcher = dirs
+		}
 		rules, _ := matcher.Match(parts, []string{"export-ignore"})
 		if ignore := rules["export-ignore"]; ignore != nil && ignore.IsSet() {
 			continue
