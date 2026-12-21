@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"reflect"
+	"slices"
 	"testing"
 	"testing/iotest"
 
@@ -678,6 +679,82 @@ func blobHash(content []byte) plumbing.Hash {
 	return hasher.Sum()
 }
 
+type deltaReadStorage struct {
+	*memory.Storage
+	lowMemory bool
+	reads     []plumbing.Hash
+}
+
+func (s *deltaReadStorage) LowMemoryMode() bool { return s.lowMemory }
+
+func (s *deltaReadStorage) EncodedObject(typ plumbing.ObjectType, h plumbing.Hash) (plumbing.EncodedObject, error) {
+	s.reads = append(s.reads, h)
+	return s.Storage.EncodedObject(typ, h)
+}
+
+func TestParserDeltaCache(t *testing.T) {
+	t.Parallel()
+
+	pack, midHash, leafHash := buildRefOnOfsDeltaChainPack(t)
+	for _, tc := range []struct {
+		name      string
+		lowMemory bool
+		override  bool
+		stream    bool
+		wantRead  bool
+	}{
+		{name: "high memory"},
+		{name: "low memory", lowMemory: true, wantRead: true},
+		{name: "high memory override", lowMemory: true, override: true},
+		{name: "non-seekable stream", lowMemory: true, stream: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			s := &deltaReadStorage{Storage: memory.NewStorage(), lowMemory: tc.lowMemory}
+			opts := []packfile.ParserOption{packfile.WithStorage(s)}
+			if tc.override {
+				opts = append(opts, packfile.WithHighMemoryMode())
+			}
+
+			var src io.Reader = bytes.NewReader(pack)
+			if tc.stream {
+				src = bytes.NewBuffer(pack)
+			}
+			_, err := packfile.NewParser(src, opts...).Parse()
+			require.NoError(t, err)
+			require.NoError(t, s.HasEncodedObject(midHash))
+			require.NoError(t, s.HasEncodedObject(leafHash))
+			assert.Equal(t, tc.wantRead, slices.Contains(s.reads, midHash), "read resolved delta from storage")
+		})
+	}
+}
+
+func BenchmarkParserDeltaCache(b *testing.B) {
+	const depth = 64
+	pack := buildAlternatingDeltaChainPack(b, depth)
+	for _, tc := range []struct {
+		name string
+		mode packfile.ParserOption
+	}{
+		{"low", nil},
+		{"high", packfile.WithHighMemoryMode()},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			s := &deltaReadStorage{lowMemory: true, reads: make([]plumbing.Hash, 0, depth)}
+			b.ReportAllocs()
+			for b.Loop() {
+				s.Storage = memory.NewStorage()
+				s.reads = s.reads[:0]
+				p := packfile.NewParser(bytes.NewReader(pack), packfile.WithStorage(s), tc.mode)
+				if _, err := p.Parse(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // TestParserResolvesRefDeltaOfOfsDelta covers a pack containing a chain
 // where a REF_DELTA's base is itself an OFS_DELTA. This shape is legal per
 // the packfile spec and canonical Git's threaded_second_pass
@@ -690,12 +767,8 @@ func blobHash(content []byte) plumbing.Hash {
 // thin-pack external reference, and then fail to materialise the leaf
 // object.
 //
-// The probe runs under every storage mode the parser supports, because
-// the storage-backed paths (parentReader at parser.go:333 and the
-// LowMemoryMode branch in ensureContent) reload a resolved delta's
-// contents through parent.Hash, and the new depth-first walk depends on
-// that hash being set on the just-resolved OFS-delta before any REF-delta
-// children look it up.
+// In low-memory mode the parser also needs the resolved OFS-delta's
+// hash to reload its contents from storage for the REF-delta.
 func TestParserResolvesRefDeltaOfOfsDelta(t *testing.T) {
 	t.Parallel()
 

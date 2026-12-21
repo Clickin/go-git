@@ -97,7 +97,8 @@ type LowMemoryCapable interface {
 // are parsed.
 func NewParser(data io.Reader, opts ...ParserOption) *Parser {
 	p := &Parser{
-		objectFormat: format.DefaultObjectFormat,
+		objectFormat:  format.DefaultObjectFormat,
+		lowMemoryMode: true,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -112,17 +113,10 @@ func NewParser(data io.Reader, opts ...ParserOption) *Parser {
 	}
 
 	p.scanner = NewScanner(data, sopts...)
+	p.scanner.storage = p.storage
 
-	if p.storage != nil {
-		p.scanner.storage = p.storage
-
-		lm, ok := p.storage.(LowMemoryCapable)
-		p.lowMemoryMode = ok && lm.LowMemoryMode()
-	}
-
-	if p.scanner.seeker == nil {
-		p.lowMemoryMode = false
-	}
+	lm, ok := p.storage.(LowMemoryCapable)
+	p.lowMemoryMode = p.lowMemoryMode && ok && lm.LowMemoryMode() && p.scanner.seeker != nil
 	p.scanner.lowMemoryMode = p.lowMemoryMode
 	p.cache = newParserCache()
 
@@ -140,7 +134,8 @@ func (p *Parser) storeOrCache(oh *ObjectHeader) error {
 
 		defer func() { _ = w.Close() }()
 
-		_, err = ioutil.CopyBufferPool(w, oh.content)
+		// Writing the buffer itself would drain the cached delta base.
+		_, err = bytes.NewReader(oh.content.Bytes()).WriteTo(w)
 		if err != nil {
 			return err
 		}
@@ -484,7 +479,7 @@ func (p *Parser) parentReader(parent *ObjectHeader) (io.ReaderAt, int64, error) 
 		return bytes.NewReader(b), int64(len(b)), nil
 	}
 
-	if parent.content != nil && parent.content.Len() > 0 {
+	if parent.content != nil && (parent.content.Len() > 0 || parent.Size == 0) {
 		return contents()
 	}
 
