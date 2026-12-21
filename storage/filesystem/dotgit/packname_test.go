@@ -5,6 +5,7 @@ import (
 	iofs "io/fs"
 	"path"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +17,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/format/config"
+	"github.com/go-git/go-git/v6/plumbing/format/idxfile"
 )
 
 // Git loads every .idx in objects/pack that has a matching .pack, whatever
@@ -127,6 +130,67 @@ func TestLooseObjectsPackIsReadable(t *testing.T) {
 	})
 }
 
+func TestRenamedPackTrailers(t *testing.T) {
+	t.Parallel()
+
+	for _, format := range []config.ObjectFormat{config.SHA1, config.SHA256} {
+		t.Run(string(format), func(t *testing.T) {
+			f := fixtures.ByTag("packfile").ByObjectFormat(string(format)).One()
+			data := packBytes(t, f)
+			h := plumbing.NewHash(f.PackfileHash)
+			fs := memfs.New()
+			opts := Options{ObjectFormat: format, WriteReverseIndex: true, ReadReverseIndex: true}
+			dot := NewWithOptions(fs, opts)
+			w, err := dot.NewObjectPack()
+			require.NoError(t, err)
+			_, err = w.Write(data)
+			require.NoError(t, err)
+			require.NoError(t, w.Close())
+			require.NoError(t, dot.Close())
+
+			const base = "objects/pack/pack-arbitrary"
+			for _, ext := range []string{packExt, idxExt, revExt} {
+				require.NoError(t, fs.Rename("objects/pack/pack-"+h.String()+ext, base+ext))
+			}
+			dot = NewWithOptions(fs, opts)
+			defer func() { _ = dot.Close() }()
+			packs, err := dot.ObjectPacks()
+			require.NoError(t, err)
+			require.Equal(t, []plumbing.Hash{h}, packs)
+			rev, err := dot.ObjectPackRev(h)
+			require.NoError(t, err)
+			require.Equal(t, "pack-arbitrary.rev", filepath.Base(rev.Name()))
+			require.NoError(t, rev.Close())
+
+			data[len(data)-1] ^= 1
+			overwritePackFile(t, fs, base+packExt, data)
+			_, err = dot.ObjectPacks()
+			require.ErrorIs(t, err, idxfile.ErrMalformedIdxFile)
+		})
+	}
+}
+
+func TestShortPackTrailers(t *testing.T) {
+	t.Parallel()
+
+	for ext, size := range map[string]int{packExt: config.SHA1Size, idxExt: 2 * config.SHA1Size} {
+		t.Run(ext, func(t *testing.T) {
+			fs := memfs.New()
+			h := writeFixturePack(t, fs, "renamed", packExt, idxExt)
+			dot := New(fs)
+			defer func() { _ = dot.Close() }()
+
+			pack, err := dot.ObjectPack(h)
+			require.NoError(t, err)
+			require.NoError(t, pack.Close())
+
+			overwritePackFile(t, fs, dot.packFilePath("renamed", ext), make([]byte, size-1))
+			_, err = dot.packTrailer("renamed", ext)
+			require.Error(t, err)
+		})
+	}
+}
+
 func TestRenamedPackWriterAndDeletion(t *testing.T) {
 	t.Parallel()
 
@@ -196,8 +260,13 @@ func TestSameHashUnderTwoNamesIsListedOnceAndReadAsPack(t *testing.T) {
 		hex := fixtures.Basic().One().PackfileHash
 		h := writeFixturePack(t, fs, "pack-"+hex, packExt, idxExt, revExt)
 		writeFixturePack(t, fs, "loose-"+hex, packExt, idxExt, promisorExt)
+		alias := strings.Repeat("1", h.HexSize())
+		writeFixturePack(t, fs, "pack-"+alias, packExt, idxExt)
 		dot := NewWithOptions(fs, opts)
 		defer func() { _ = dot.Close() }()
+
+		_, err := dot.ObjectPack(plumbing.NewHash(alias))
+		require.ErrorIs(t, err, ErrPackfileNotFound)
 
 		packs, err := dot.ObjectPacks()
 		require.NoError(t, err)
@@ -210,7 +279,10 @@ func TestSameHashUnderTwoNamesIsListedOnceAndReadAsPack(t *testing.T) {
 		pack, err := dot.ObjectPack(h)
 		require.NoError(t, err)
 		assert.Equal(t, "pack-"+hex+packExt, filepath.Base(pack.Name()))
+		data, err := io.ReadAll(pack)
+		require.NoError(t, err)
 		require.NoError(t, pack.Close())
+		require.Equal(t, packBytes(t, fixtures.Basic().One()), data)
 	})
 }
 
