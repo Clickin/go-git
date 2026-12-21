@@ -234,8 +234,7 @@ func parseCombineFilter(arg string) (filterSpec, error) {
 	return spec, nil
 }
 
-// Only policy refusals are safe to send to the client, not storage or
-// configuration errors. Git uses send_err_and_die for these refusals.
+// Only send filter refusals to the client, never storage or configuration errors.
 type filterRefusal string
 
 func (e filterRefusal) Error() string { return string(e) }
@@ -272,9 +271,8 @@ func (p filterPolicy) check(spec filterSpec) error {
 }
 
 // revlistFilter returns what spec omits. A combine filter omits what any of
-// its sub-filters omits.
-//
-// shortcut: refuse sparse:oid until the walk supports path matching.
+// its sub-filters omits. It refuses sparse:oid because the walk does not
+// yet support path-based object filtering.
 func (spec filterSpec) revlistFilter() (revwalk.Filter, error) {
 	switch spec.name {
 	case "tree":
@@ -285,6 +283,10 @@ func (spec filterSpec) revlistFilter() (revwalk.Filter, error) {
 	case "sparse:oid":
 		return revwalk.Filter{}, filterRefusal("filter 'sparse:oid' not supported")
 	case "combine":
+		if len(spec.subs) == 0 {
+			// Git includes root trees but skips their contents for combine:+.
+			return revwalk.Filter{TreeDepth: 1}, nil
+		}
 		var f revwalk.Filter
 		for _, sub := range spec.subs {
 			sf, err := sub.revlistFilter()

@@ -86,10 +86,7 @@ const (
 	// maxRefLeafLen bounds the last component, the one that becomes the file
 	// holding the reference. Git needs room beside it for refLockSuffix, so
 	// the longest reference git can update stops that much short of the
-	// longest one a filesystem can hold. go-git writes the file in place and
-	// would take the longer name, which is the worse outcome of the two: not
-	// a reference that fails to store, but one only go-git can move, that
-	// git reports as unlockable whenever something finally tries.
+	// longest one a filesystem can hold.
 	maxRefLeafLen = maxRefComponentLen - len(refLockSuffix)
 
 	// maxHeadRefSize is how much of HEAD is examined. A longer file is

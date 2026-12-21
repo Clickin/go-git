@@ -12,6 +12,7 @@ import (
 	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/format/packfile"
 	"github.com/go-git/go-git/v6/plumbing/format/pktline"
+	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/plumbing/protocol"
 	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
@@ -100,8 +101,9 @@ type PostReceiveInfo struct {
 // updates run. See ErrFunnyRefname and ErrDuplicateRefname.
 // Commands execute even when report-status is not requested. Updates use the
 // storer's compare-and-set operation on the resolved target. Deletes use
-// [storer.ConditionalReferenceRemover] when available, otherwise the check
-// and removal are separate.
+// [storer.ReferenceRemover] when available, otherwise the check
+// and removal are separate. Branch updates must fast-forward when
+// receive.denyNonFastForwards is enabled.
 //
 // Atomic pushes require conditional removal and default to enabled unless
 // receive.advertiseAtomic is false. All checks precede writes. A write failure
@@ -198,6 +200,10 @@ func ReceivePack(
 		pushOpts     packp.PushOptions
 	)
 
+	denyNonFF, err := receiveBool(st, "denyNonFastForwards", false)
+	if err != nil {
+		return err
+	}
 	if caps.Supports(capability.Atomic) {
 		ok, err := supportsAtomicPush(st)
 		if err != nil {
@@ -403,7 +409,7 @@ func ReceivePack(
 			return err
 		}
 	}
-	updateReferences(st, view, updreq, cmdStatus, &firstErr)
+	updateReferences(st, view, updreq, denyNonFF, cmdStatus, &firstErr)
 	if q := opts.Quarantine; q != nil {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(err, q.Recover(original))
@@ -607,9 +613,12 @@ func checkRefname(ref plumbing.ReferenceName) error {
 	return nil
 }
 
-func updateReferences(st storage.Storer, view *uploadStorage, req *packp.UpdateRequests, cmdStatus map[plumbing.ReferenceName]error, firstErr *error) {
+func updateReferences(st storage.Storer, view *uploadStorage, req *packp.UpdateRequests, denyNonFF bool, cmdStatus map[plumbing.ReferenceName]error, firstErr *error) {
 	atomic := req.Capabilities.Supports(capability.Atomic)
-	type change struct{ old, next *plumbing.Reference }
+	type change struct {
+		name      plumbing.ReferenceName
+		old, next *plumbing.Reference
+	}
 	var pending []change
 
 	// Git checks old IDs at commit. Remember conflicts without writing, but
@@ -704,6 +713,26 @@ func updateReferences(st storage.Storer, view *uploadStorage, req *packp.UpdateR
 				continue
 			}
 
+			if denyNonFF && cmd.Name.IsBranch() {
+				old, err := object.GetCommit(st, cmd.Old)
+				if err != nil {
+					setStatus(cmdStatus, firstErr, cmd.Name, err)
+					continue
+				}
+				newCommit, err := object.GetCommit(st, cmd.New)
+				if err != nil {
+					setStatus(cmdStatus, firstErr, cmd.Name, err)
+					continue
+				}
+				ff, err := old.IsAncestor(newCommit)
+				if err != nil || !ff {
+					if err == nil {
+						err = errors.New("non-fast-forward")
+					}
+					setStatus(cmdStatus, firstErr, cmd.Name, err)
+					continue
+				}
+			}
 			if atomic && current.Hash() != cmd.Old {
 				conflict(cmd.Name, storage.ErrReferenceHasChanged)
 				continue
@@ -713,7 +742,7 @@ func updateReferences(st storage.Storer, view *uploadStorage, req *packp.UpdateR
 		}
 
 		if atomic {
-			pending = append(pending, change{current, next})
+			pending = append(pending, change{name: cmd.Name, old: current, next: next})
 		} else {
 			setStatus(cmdStatus, firstErr, cmd.Name, applyReference(st, current, next, false))
 		}
@@ -744,7 +773,7 @@ func updateReferences(st storage.Storer, view *uploadStorage, req *packp.UpdateR
 			for j := i - 1; j >= 0; j-- {
 				undo := pending[j]
 				if err := applyReference(st, undo.next, undo.old, true); err != nil {
-					*firstErr = errors.Join(*firstErr, fmt.Errorf("rolling back %s: %w", req.Commands[j].Name, err))
+					*firstErr = errors.Join(*firstErr, fmt.Errorf("rolling back %s: %w", undo.name, err))
 				}
 			}
 			break

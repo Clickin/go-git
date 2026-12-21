@@ -164,21 +164,28 @@ func advertiseRefs(st storage.Storer, w io.Writer, service string, smart bool, v
 
 func supportsAtomicPush(st storage.Storer) (bool, error) {
 	// Undoing a create must not delete another writer's replacement.
-	if _, ok := st.(storer.ConditionalReferenceRemover); !ok {
+	if _, ok := st.(storer.ReferenceRemover); !ok {
 		return false, nil
 	}
+	return receiveBool(st, "advertiseAtomic", true)
+}
+
+func receiveBool(st storage.Storer, key string, fallback bool) (bool, error) {
 	cfg, err := st.Config()
 	if err != nil {
 		return false, err
 	}
+	if cfg == nil {
+		return false, errors.New("missing repository config")
+	}
 	if cfg.Raw == nil || !cfg.Raw.HasSection("receive") {
-		return true, nil
+		return fallback, nil
 	}
 	receive := cfg.Raw.Section("receive")
-	if !receive.HasOption("advertiseAtomic") {
-		return true, nil
+	if !receive.HasOption(key) {
+		return fallback, nil
 	}
-	value := receive.Option("advertiseAtomic")
+	value := receive.Option(key)
 	switch strings.ToLower(value) {
 	case "true", "yes", "on":
 		return true, nil
@@ -187,7 +194,7 @@ func supportsAtomicPush(st storage.Storer) (bool, error) {
 	}
 	n, err := strconv.ParseInt(value, 0, 32)
 	if err != nil {
-		return false, fmt.Errorf("invalid boolean for receive.advertiseAtomic: %q", value)
+		return false, fmt.Errorf("invalid boolean for receive.%s: %q", key, value)
 	}
 	return n != 0, nil
 }

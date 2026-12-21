@@ -700,11 +700,13 @@ func TestParserDeltaCache(t *testing.T) {
 		name      string
 		lowMemory bool
 		override  bool
+		stream    bool
 		wantRead  bool
 	}{
 		{name: "high memory"},
 		{name: "low memory", lowMemory: true, wantRead: true},
 		{name: "high memory override", lowMemory: true, override: true},
+		{name: "non-seekable stream", lowMemory: true, stream: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -715,11 +717,40 @@ func TestParserDeltaCache(t *testing.T) {
 				opts = append(opts, packfile.WithHighMemoryMode())
 			}
 
-			_, err := packfile.NewParser(bytes.NewReader(pack), opts...).Parse()
+			var src io.Reader = bytes.NewReader(pack)
+			if tc.stream {
+				src = bytes.NewBuffer(pack)
+			}
+			_, err := packfile.NewParser(src, opts...).Parse()
 			require.NoError(t, err)
 			require.NoError(t, s.HasEncodedObject(midHash))
 			require.NoError(t, s.HasEncodedObject(leafHash))
 			assert.Equal(t, tc.wantRead, slices.Contains(s.reads, midHash), "read resolved delta from storage")
+		})
+	}
+}
+
+func BenchmarkParserDeltaCache(b *testing.B) {
+	const depth = 64
+	pack := buildAlternatingDeltaChainPack(b, depth)
+	for _, tc := range []struct {
+		name string
+		mode packfile.ParserOption
+	}{
+		{"low", nil},
+		{"high", packfile.WithHighMemoryMode()},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			s := &deltaReadStorage{lowMemory: true, reads: make([]plumbing.Hash, 0, depth)}
+			b.ReportAllocs()
+			for b.Loop() {
+				s.Storage = memory.NewStorage()
+				s.reads = s.reads[:0]
+				p := packfile.NewParser(bytes.NewReader(pack), packfile.WithStorage(s), tc.mode)
+				if _, err := p.Parse(); err != nil {
+					b.Fatal(err)
+				}
+			}
 		})
 	}
 }

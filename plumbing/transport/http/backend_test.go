@@ -457,7 +457,7 @@ func TestBackend_HTTP_E2E_PartialClone(t *testing.T) {
 	run(t, repoDir, "git", "config", "--unset", "uploadpackfilter.tree.allow")
 
 	for _, version := range []string{"0", "2"} {
-		for _, filter := range []string{"blob:none", "blob:limit=1k", "tree:0", "tree:1", "tree:2"} {
+		for _, filter := range []string{"blob:none", "blob:limit=1k", "tree:0", "tree:1", "tree:2", "object:type=commit", "combine:tree:2+blob:none"} {
 			t.Run("protocol v"+version+"/"+filter, func(t *testing.T) {
 				t.Parallel()
 				dir := t.TempDir()

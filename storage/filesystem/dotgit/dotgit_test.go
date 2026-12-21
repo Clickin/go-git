@@ -1171,10 +1171,8 @@ func (s *SuiteDotGit) TestSetRefRejectsInvalidSymbolicTarget() {
 
 // Git's files backend updates refs/heads/main by creating refs/heads/main.lock
 // beside it, so the longest reference git can move stops that suffix short of
-// the longest one a directory entry can hold. go-git writes the file in place
-// and would take the longer name, leaving a reference only go-git can move:
-// git update-ref and git branch -f fail with ENAMETOOLONG, and nothing says so
-// until one of them runs. A name is refused at creation instead.
+// the longest one a directory entry can hold. Reject longer names before
+// trying to create the lock file.
 //
 // The two limits differ by where the component sits. Only the last one becomes
 // the file git locks; the ones before it are directories, which stop at what

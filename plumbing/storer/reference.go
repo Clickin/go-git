@@ -29,8 +29,8 @@ type ReferenceStorer interface {
 	PackRefs() error
 }
 
-// ConditionalReferenceRemover is an optional capability of a ReferenceStorer.
-type ConditionalReferenceRemover interface {
+// ReferenceRemover is an optional capability of a ReferenceStorer.
+type ReferenceRemover interface {
 	// CheckAndRemoveReference removes old.Name() only if the stored reference
 	// still matches old, without dereferencing symbolic references. Compare
 	// the reference type and the object ID or symbolic target under the same

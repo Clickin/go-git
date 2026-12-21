@@ -3,6 +3,7 @@ package transport
 import (
 	"bytes"
 	"context"
+	"io"
 	"math"
 	"testing"
 
@@ -10,7 +11,11 @@ import (
 
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/internal/revwalk"
+	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/format/pktline"
 	"github.com/go-git/go-git/v6/plumbing/protocol"
+	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
+	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
 	"github.com/go-git/go-git/v6/storage/memory"
 	"github.com/go-git/go-git/v6/utils/ioutil"
 )
@@ -55,6 +60,8 @@ func TestUploadFilter(t *testing.T) {
 			want: &revwalk.Filter{OmitCommits: true, OmitBlobs: true, BlobLimit: 10},
 		},
 
+		{name: "combine:+ keeps root trees", config: allowFilterConfig, spec: "combine:+", want: &revwalk.Filter{TreeDepth: 1}},
+		{name: "combine:+++ keeps root trees", config: allowFilterConfig, spec: "combine:+++", want: &revwalk.Filter{TreeDepth: 1}},
 		{name: "tree depth", config: allowFilterConfig, spec: "tree:1", want: &revwalk.Filter{TreeDepth: 1}},
 		{name: "strictest tree depth", config: allowFilterConfig, spec: "combine:tree:3+tree:1+tree:2", want: &revwalk.Filter{TreeDepth: 1}},
 		{name: "sparse:oid", config: allowFilterConfig, spec: "sparse:oid=main:.sparse", err: ErrFilterNotSupported, msg: "sparse:oid"},
@@ -122,6 +129,45 @@ func TestUploadFilter(t *testing.T) {
 			}
 			require.ErrorContains(t, err, tc.msg)
 		})
+	}
+}
+
+func TestUploadPackSparseFilterRefusal(t *testing.T) {
+	t.Parallel()
+
+	st := storageWithConfig(t, allowFilterConfig)
+	want := plumbing.NewHash("1111111111111111111111111111111111111111")
+	for _, tc := range []struct {
+		spec, message string
+		wantERR       bool
+	}{
+		{"sparse:oid=main:.sparse", "filter 'sparse:oid' not supported", true},
+		{"sparse:path=x", "sparse:path filters support has been dropped", false},
+	} {
+		for _, version := range []string{"0", "2"} {
+			t.Run("v"+version+"/"+tc.spec, func(t *testing.T) {
+				var req io.ReadCloser
+				if version == "2" {
+					req = v2Request(t, "fetch", nil, []string{"want " + want.String(), "filter " + tc.spec, "done"})
+				} else {
+					up := packp.UploadRequest{Wants: []plumbing.Hash{want}, Filter: packp.Filter(tc.spec)}
+					up.Capabilities.Add(capability.Filter)
+					req = io.NopCloser(bytes.NewReader(encodeV1Request(t, &up)))
+				}
+				var out bytes.Buffer
+				err := UploadPack(t.Context(), st, req, ioutil.WriteNopCloser(&out), &UploadPackRequest{
+					GitProtocol: "version=" + version, StatelessRPC: true,
+				})
+				require.EqualError(t, err, tc.message)
+				if tc.wantERR {
+					require.ErrorIs(t, err, ErrFilterNotSupported)
+					var refusal pktline.ErrorLine
+					require.NoError(t, refusal.Decode(&out))
+					require.Equal(t, tc.message, refusal.Text)
+				}
+				require.Zero(t, out.Len())
+			})
+		}
 	}
 }
 

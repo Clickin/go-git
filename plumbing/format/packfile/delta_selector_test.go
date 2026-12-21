@@ -290,6 +290,49 @@ func (s *DeltaSelectorSuite) TestWindowMemory() {
 	s.Equal(s.hashes["o3"], objects[3].Hash())
 }
 
+func (s *DeltaSelectorSuite) TestWindowMemoryRespectsWindowCount() {
+	s.ds.WindowMemory = 1
+	hashes := []plumbing.Hash{s.hashes["o1"], s.hashes["o2"]}
+	objects, err := s.ds.ObjectsToPack(hashes, 1)
+	s.Require().NoError(err)
+	s.False(objects[1].IsDelta(), "the target occupies the only window slot")
+}
+
+func BenchmarkDeltaSelector(b *testing.B) {
+	const size = 1 << 20
+	store := memory.NewStorage()
+	hashes := make([]plumbing.Hash, 12)
+	for i := range hashes {
+		obj := newObject(plumbing.BlobObject, bytes.Repeat([]byte{byte(i)}, size))
+		h, err := store.SetEncodedObject(obj)
+		if err != nil {
+			b.Fatal(err)
+		}
+		hashes[i] = h
+	}
+
+	for _, tc := range []struct {
+		name      string
+		threshold uint64
+		budget    uint64
+	}{
+		{name: "Default"},
+		{name: "WindowMemory", budget: 2 * size},
+		{name: "BigFileThreshold", threshold: size / 2},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			ds := NewDeltaSelector(store)
+			ds.BigFileThreshold = tc.threshold
+			ds.WindowMemory = tc.budget
+			for b.Loop() {
+				if _, err := ds.ObjectsToPack(hashes, 10); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func (s *DeltaSelectorSuite) TestDefaultDeltaPack() {
 	s.Zero(s.ds.BigFileThreshold)
 	s.Zero(s.ds.WindowMemory)

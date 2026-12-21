@@ -27,14 +27,14 @@ type Storer interface {
 	ModuleStorer
 }
 
-// CheckAndRemoveReference uses [storer.ConditionalReferenceRemover] when available.
+// CheckAndRemoveReference uses [storer.ReferenceRemover] when available.
 // Otherwise the comparison and removal are separate: callers must serialize
 // writers to prevent a concurrent change between them.
 func CheckAndRemoveReference(s storer.ReferenceStorer, old *plumbing.Reference) error {
 	if old == nil {
 		return plumbing.ErrReferenceNotFound
 	}
-	if remover, ok := s.(storer.ConditionalReferenceRemover); ok {
+	if remover, ok := s.(storer.ReferenceRemover); ok {
 		return remover.CheckAndRemoveReference(old)
 	}
 

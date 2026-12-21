@@ -10,10 +10,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-git/go-billy/v6/memfs"
 	"github.com/go-git/go-billy/v6/osfs"
+	"github.com/stretchr/testify/require"
+
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/storage"
-	"github.com/stretchr/testify/require"
 )
 
 func TestNativeReferenceCAS(t *testing.T) {
@@ -72,7 +74,8 @@ func TestNativeReferenceCAS(t *testing.T) {
 	require.NoError(t, d.SetRef(next, old))
 	lock := filepath.Join(dir, "packed-refs.lock")
 	require.NoError(t, os.WriteFile(lock, nil, 0600))
-	require.Error(t, d.CheckAndRemoveRef(next))
+	require.ErrorIs(t, d.PackRefs(), os.ErrExist)
+	require.ErrorIs(t, d.CheckAndRemoveRef(next), os.ErrExist)
 	require.Equal(t, next.Hash().String(), run("", "rev-parse", name))
 	require.NoError(t, os.Remove(lock))
 	require.NoError(t, d.CheckAndRemoveRef(next))
@@ -94,8 +97,38 @@ func TestNativeReferenceCAS(t *testing.T) {
 	}
 }
 
+func TestConcurrentReferenceUpdateAndDelete(t *testing.T) {
+	dir := t.TempDir()
+	writer, remover := New(osfs.New(dir)), New(osfs.New(dir))
+	const name = "refs/heads/topic"
+	old := plumbing.NewReferenceFromStrings(name, "1111111111111111111111111111111111111111")
+	next := plumbing.NewReferenceFromStrings(name, "2222222222222222222222222222222222222222")
+	absent := plumbing.NewHashReference(name, plumbing.ZeroHash)
+	for i := range 20 {
+		require.NoError(t, writer.SetRef(old, absent))
+		if i%2 == 0 {
+			require.NoError(t, writer.PackRefs())
+		}
+		deleted := make(chan error, 1)
+		go func() { deleted <- remover.CheckAndRemoveRef(old) }()
+		updateErr := writer.SetRef(next, old)
+		deleteErr := <-deleted
+		got, err := writer.Ref(name)
+		if deleteErr == nil {
+			require.True(t, errors.Is(updateErr, os.ErrExist) || errors.Is(updateErr, storage.ErrReferenceHasChanged), "update: %v", updateErr)
+			require.ErrorIs(t, err, plumbing.ErrReferenceNotFound)
+		} else {
+			require.True(t, errors.Is(deleteErr, os.ErrExist) || errors.Is(deleteErr, storage.ErrReferenceHasChanged), "delete: %v", deleteErr)
+			require.NoError(t, updateErr)
+			require.NoError(t, err)
+			require.Equal(t, next, got)
+			require.NoError(t, remover.CheckAndRemoveRef(next))
+		}
+	}
+}
+
 func TestSetRefZeroOld(t *testing.T) {
-	d := New(osfs.New(t.TempDir()))
+	d := New(memfs.New())
 	name := plumbing.ReferenceName("refs/heads/x")
 	zero := plumbing.NewHashReference(name, plumbing.ZeroHash)
 	one := plumbing.NewHashReference(name, plumbing.NewHash("1111111111111111111111111111111111111111"))
