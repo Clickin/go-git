@@ -1,0 +1,66 @@
+// Package revwalk implements the built-in object walk for revlist and upload-pack.
+package revwalk
+
+import (
+	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/storer"
+)
+
+// Filter omits objects from the result of Objects, as the --filter
+// option of git rev-list does. The zero Filter omits nothing.
+//
+// Only objects the walk reaches are filtered. A want, and the target of a
+// want that is a tag, is returned whatever the filter says, as git filters
+// only objects the user did not give (list-objects-filter.c). So the walk
+// never omits a tag: it reaches tags only as wants.
+type Filter struct {
+	// OmitCommits omits commits.
+	OmitCommits bool
+	// OmitTrees omits trees.
+	OmitTrees bool
+	// OmitBlobs omits blobs.
+	OmitBlobs bool
+	// BlobLimit, if positive, omits blobs of BlobLimit bytes or more. A
+	// blob that is missing is returned, as git does, since its size
+	// cannot be read.
+	BlobLimit int64
+	// TreeDepth, if positive, excludes trees and blobs at this depth or
+	// deeper. The root is at zero; tree:0 uses OmitTrees and OmitBlobs.
+	TreeDepth uint64
+}
+
+// skipsTrees reports whether f omits everything below a tree, so the walk
+// need not read trees at all.
+func (f Filter) skipsTrees() bool {
+	return f.OmitTrees && f.OmitBlobs
+}
+
+// Objects walks wants excluding haves, stopping at shallows and the
+// store's own shallow commits. It never delegates to a custom walker.
+func Objects(s storer.EncodedObjectStorer, wants, haves, shallows []plumbing.Hash, filter Filter) ([]plumbing.Hash, error) {
+	w, err := newObjectWalk(s)
+	if err != nil {
+		return nil, err
+	}
+	w.filter = filter
+	// Only a pure depth filter can show an object on a later visit.
+	if filter.TreeDepth > 0 && !filter.OmitCommits && !filter.OmitTrees && !filter.OmitBlobs && filter.BlobLimit == 0 {
+		w.seenAtDepth = make(map[plumbing.Hash]uint64)
+	}
+	if filter.OmitCommits {
+		w.given = make(map[plumbing.Hash]struct{})
+	}
+	for _, h := range shallows {
+		w.shallows[h] = struct{}{}
+	}
+	if err := w.seedHaves(haves); err != nil {
+		return nil, err
+	}
+	if err := w.seedWants(wants); err != nil {
+		return nil, err
+	}
+	if err := w.walk(); err != nil {
+		return nil, err
+	}
+	return w.result, nil
+}
