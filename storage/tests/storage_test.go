@@ -386,13 +386,13 @@ func TestCheckAndSetReference(t *testing.T) {
 
 	forEachStorage(t, func(sto Storer, t *testing.T) {
 		err := sto.SetReference(
-			plumbing.NewReferenceFromStrings("refs/foo", "482e0eada5de4039e6f216b45b3c9b683b83bfa"),
+			plumbing.NewReferenceFromStrings("refs/foo", "482e0eada5de4039e6f216b45b3c9b683b83bfa1"),
 		)
 		require.NoError(t, err)
 
 		err = sto.CheckAndSetReference(
 			plumbing.NewReferenceFromStrings("refs/foo", "bc9968d75e48de59f0870ffb71f5e160bbbdcf52"),
-			plumbing.NewReferenceFromStrings("refs/foo", "482e0eada5de4039e6f216b45b3c9b683b83bfa"),
+			plumbing.NewReferenceFromStrings("refs/foo", "482e0eada5de4039e6f216b45b3c9b683b83bfa1"),
 		)
 		require.NoError(t, err)
 
@@ -477,6 +477,48 @@ func TestRemoveReferenceNonExistent(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "bc9968d75e48de59f0870ffb71f5e160bbbdcf52", e.Hash().String())
 	})
+}
+
+func TestCheckAndRemoveReference(t *testing.T) {
+	t.Parallel()
+
+	forEachStorage(t, func(sto Storer, t *testing.T) {
+		ref := plumbing.NewReferenceFromStrings("refs/heads/x", "bc9968d75e48de59f0870ffb71f5e160bbbdcf52")
+		stale := plumbing.NewReferenceFromStrings("refs/heads/x", "482e0eada5de4039e6f216b45b3c9b683b83bfa1")
+		require.Implements(t, (*storer.ReferenceRemover)(nil), sto)
+		require.NoError(t, sto.SetReference(ref))
+		require.ErrorIs(t, storage.CheckAndRemoveReference(sto, stale), storage.ErrReferenceHasChanged)
+		got, err := sto.Reference(ref.Name())
+		require.NoError(t, err)
+		assert.Equal(t, ref, got)
+
+		require.NoError(t, storage.CheckAndRemoveReference(sto, ref))
+		_, err = sto.Reference(ref.Name())
+		assert.ErrorIs(t, err, plumbing.ErrReferenceNotFound)
+		assert.ErrorIs(t, storage.CheckAndRemoveReference(sto, ref), plumbing.ErrReferenceNotFound)
+		assert.ErrorIs(t, storage.CheckAndRemoveReference(sto, nil), plumbing.ErrReferenceNotFound)
+
+		alias := plumbing.NewSymbolicReference("refs/heads/alias", ref.Name())
+		require.NoError(t, sto.SetReference(alias))
+		other := plumbing.NewSymbolicReference(alias.Name(), plumbing.Master)
+		require.ErrorIs(t, storage.CheckAndRemoveReference(sto, other), storage.ErrReferenceHasChanged)
+		zero := plumbing.NewHashReference(alias.Name(), plumbing.ZeroHash)
+		require.ErrorIs(t, storage.CheckAndRemoveReference(sto, zero), storage.ErrReferenceHasChanged)
+		require.NoError(t, storage.CheckAndRemoveReference(sto, alias))
+		_, err = sto.Reference(alias.Name())
+		assert.ErrorIs(t, err, plumbing.ErrReferenceNotFound)
+	})
+}
+
+func TestCheckAndRemoveReferenceFallback(t *testing.T) {
+	t.Parallel()
+	legacy := struct{ storer.ReferenceStorer }{memory.NewStorage()}
+	ref := plumbing.NewSymbolicReference(plumbing.HEAD, plumbing.Master)
+	require.NoError(t, legacy.SetReference(ref))
+	stale := plumbing.NewSymbolicReference(plumbing.HEAD, "refs/heads/other")
+	require.ErrorIs(t, storage.CheckAndRemoveReference(legacy, stale), storage.ErrReferenceHasChanged)
+	require.NoError(t, storage.CheckAndRemoveReference(legacy, ref))
+	require.ErrorIs(t, storage.CheckAndRemoveReference(legacy, ref), plumbing.ErrReferenceNotFound)
 }
 
 func TestGetReferenceNotFound(t *testing.T) {

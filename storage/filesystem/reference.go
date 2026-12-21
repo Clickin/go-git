@@ -70,6 +70,11 @@ func (r *ReferenceStorage) RemoveReference(n plumbing.ReferenceName) error {
 	return r.dir.RemoveRef(n)
 }
 
+// CheckAndRemoveReference applies the same path checks as RemoveReference.
+func (r *ReferenceStorage) CheckAndRemoveReference(old *plumbing.Reference) error {
+	return r.dir.CheckAndRemoveRef(old)
+}
+
 // CountLooseRefs returns the number of loose references.
 func (r *ReferenceStorage) CountLooseRefs() (int, error) {
 	return r.dir.CountLooseRefs()

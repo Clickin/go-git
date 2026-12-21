@@ -1,92 +1,68 @@
 package dotgit
 
 import (
-	"fmt"
+	"errors"
+	"io"
 	"os"
 
 	"github.com/go-git/go-billy/v6"
 
 	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/storage"
 	"github.com/go-git/go-git/v6/utils/ioutil"
 )
 
-func (d *DotGit) setRef(fileName, content string, old *plumbing.Reference) (err error) {
-	if billy.CapabilityCheck(d.fs, billy.ReadAndWriteCapability) {
-		return d.setRefRwfs(fileName, content, old)
+// lockRef holds a name without replacing its contents on unlock.
+func (d *DotGit) lockRef(name string) (func(*error), error) {
+	path := name + refLockSuffix
+	f, err := d.fs.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+	if err != nil {
+		return nil, err
 	}
-
-	return d.setRefNorwfs(fileName, content, old)
+	return func(err *error) {
+		ioutil.CheckClose(f, err)
+		if removeErr := d.fs.Remove(path); *err == nil {
+			*err = removeErr
+		}
+	}, nil
 }
 
-func (d *DotGit) setRefRwfs(fileName, content string, old *plumbing.Reference) (err error) {
-	// If we are not checking an old ref, just truncate the file.
-	mode := os.O_RDWR | os.O_CREATE
-	if old == nil {
-		mode |= os.O_TRUNC
-	}
-
-	f, err := d.fs.OpenFile(fileName, mode, 0o666)
+// withRefFile publishes the temporary file by rename if edit returns true.
+func (d *DotGit) withRefFile(name, suffix string, edit func(billy.File) (bool, error)) (err error) {
+	path := name + suffix
+	f, err := d.fs.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
 	if err != nil {
 		return err
 	}
-
-	defer ioutil.CheckClose(f, &err)
-
-	// Lock is unlocked by the deferred Close above. This is because Unlock
-	// does not imply a fsync and thus there would be a race between
-	// Unlock+Close and other concurrent writers. Adding Sync to go-billy
-	// could work, but this is better (and avoids superfluous syncs).
-	if locker, ok := f.(billy.Locker); ok {
-		err = locker.Lock()
-		if err != nil {
-			return err
+	publish, err := edit(f)
+	ioutil.CheckClose(f, &err)
+	if publish && err == nil {
+		// After rename another writer may already own the lock path.
+		if err = d.fs.Rename(path, name); err == nil {
+			return nil
 		}
 	}
-
-	// this is a no-op to call even when old is nil.
-	err = d.checkReferenceAndTruncate(f, old)
-	if err != nil {
-		return err
+	if removeErr := d.fs.Remove(path); err == nil {
+		err = removeErr
 	}
-
-	_, err = f.Write([]byte(content))
 	return err
 }
 
-// There are some filesystems that don't support opening files in RDWD mode.
-// In these filesystems the standard SetRef function can not be used as it
-// reads the reference file to check that it's not modified before updating it.
-//
-// This version of the function writes the reference without extra checks
-// making it compatible with these simple filesystems. This is usually not
-// a problem as they should be accessed by only one process at a time.
-func (d *DotGit) setRefNorwfs(fileName, content string, old *plumbing.Reference) error {
-	_, err := d.fs.Stat(fileName)
-	if err == nil && old != nil {
-		fRead, err := d.fs.Open(fileName)
-		if err != nil {
-			return err
+func (d *DotGit) setRef(fileName, content string, old *plumbing.Reference) error {
+	return d.withRefFile(fileName, refLockSuffix, func(f billy.File) (bool, error) {
+		if old != nil {
+			current, err := d.Ref(plumbing.ReferenceName(fileName))
+			if err != nil && !errors.Is(err, plumbing.ErrReferenceNotFound) {
+				return false, err
+			}
+			// A zero old value means "absent" (git) or a stored zero hash (go-git callers).
+			create := old.Type() == plumbing.HashReference && old.Hash().IsZero()
+			unchanged := current != nil && *current == *old
+			if old.Name().String() != fileName || !(unchanged || create && current == nil) {
+				return false, storage.ErrReferenceHasChanged
+			}
 		}
-
-		ref, err := d.readReferenceFrom(fRead, old.Name().String())
-		_ = fRead.Close()
-
-		if err != nil {
-			return err
-		}
-
-		if ref.Hash() != old.Hash() {
-			return fmt.Errorf("reference has changed concurrently")
-		}
-	}
-
-	f, err := d.fs.Create(fileName)
-	if err != nil {
-		return err
-	}
-
-	defer func() { _ = f.Close() }()
-
-	_, err = f.Write([]byte(content))
-	return err
+		_, err := io.WriteString(f, content)
+		return true, err
+	})
 }

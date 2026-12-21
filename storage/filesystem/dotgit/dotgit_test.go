@@ -1171,10 +1171,8 @@ func (s *SuiteDotGit) TestSetRefRejectsInvalidSymbolicTarget() {
 
 // Git's files backend updates refs/heads/main by creating refs/heads/main.lock
 // beside it, so the longest reference git can move stops that suffix short of
-// the longest one a directory entry can hold. go-git writes the file in place
-// and would take the longer name, leaving a reference only go-git can move:
-// git update-ref and git branch -f fail with ENAMETOOLONG, and nothing says so
-// until one of them runs. A name is refused at creation instead.
+// the longest one a directory entry can hold. Reject longer names before
+// trying to create the lock file.
 //
 // The two limits differ by where the component sits. Only the last one becomes
 // the file git locks; the ones before it are directories, which stop at what
@@ -1628,6 +1626,47 @@ func BenchmarkRefMultipleTimes(b *testing.B) {
 			b.Fatalf("unexpected error: %s", err)
 		}
 	}
+}
+
+func (s *SuiteDotGit) TestCheckAndRemoveRefPacked() {
+	fs := s.EmptyFS()
+	d := New(fs)
+	packed := plumbing.NewReferenceFromStrings("refs/heads/x", "bc9968d75e48de59f0870ffb71f5e160bbbdcf52")
+	loose := plumbing.NewReferenceFromStrings("refs/heads/x", "482e0eada5de4039e6f216b45b3c9b683b83bfa1")
+	name := packed.Name()
+	s.Require().NoError(d.SetRef(packed, nil))
+	s.Require().NoError(d.PackRefs())
+	s.ErrorIs(d.CheckAndRemoveRef(loose), storage.ErrReferenceHasChanged)
+	_, err := fs.Stat(name.String())
+	s.True(os.IsNotExist(err))
+	s.Require().NoError(d.CheckAndRemoveRef(packed))
+	_, err = d.Ref(name)
+	s.ErrorIs(err, plumbing.ErrReferenceNotFound)
+
+	s.Require().NoError(d.SetRef(packed, nil))
+	s.Require().NoError(d.PackRefs())
+	s.Require().NoError(d.SetRef(loose, nil))
+	s.ErrorIs(d.CheckAndRemoveRef(packed), storage.ErrReferenceHasChanged)
+	s.Require().NoError(d.CheckAndRemoveRef(loose))
+	_, err = d.Ref(name)
+	s.ErrorIs(err, plumbing.ErrReferenceNotFound)
+}
+
+func (s *SuiteDotGit) TestReferenceWritersRespectLock() {
+	fs := s.EmptyFS()
+	d := New(fs)
+	ref := plumbing.NewReferenceFromStrings("refs/heads/x", "bc9968d75e48de59f0870ffb71f5e160bbbdcf52")
+	s.Require().NoError(d.SetRef(ref, nil))
+	s.Require().NoError(util.WriteFile(fs, ref.Name().String()+refLockSuffix, nil, 0o644))
+	_, err := d.Refs()
+	s.NoError(err)
+	s.ErrorIs(d.SetRef(ref, nil), os.ErrExist)
+	s.ErrorIs(d.SetRef(ref, ref), os.ErrExist)
+	s.ErrorIs(d.RemoveRef(ref.Name()), os.ErrExist)
+	s.ErrorIs(d.CheckAndRemoveRef(ref), os.ErrExist)
+	got, err := d.Ref(ref.Name())
+	s.Require().NoError(err)
+	s.Equal(ref, got)
 }
 
 func (s *SuiteDotGit) TestRemoveRefFromReferenceFile() {

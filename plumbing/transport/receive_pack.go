@@ -91,10 +91,10 @@ type PostReceiveInfo struct {
 // A request naming the same reference twice is rejected before hooks or reference
 // updates run. See ErrFunnyRefname and ErrDuplicateRefname.
 // Commands execute even when report-status is not requested. Updates use the
-// storer's compare-and-set operation on the resolved target. Symbolic resolution
-// is separate from the update, and deletes check the old value before a separate
-// removal. ReferenceStorer has no transaction covering these steps: callers must
-// serialize concurrent writers if they require the entire operation to be atomic.
+// storer's compare-and-set operation on the resolved target. Deletes use
+// [storer.ReferenceRemover] when available, otherwise the check
+// and removal are separate. Symbolic resolution is also separate: callers
+// must serialize writers if they require the entire operation to be atomic.
 func ReceivePack(
 	ctx context.Context,
 	st storage.Storer,
@@ -576,7 +576,7 @@ func updateReferences(st storage.Storer, req *packp.UpdateRequests, cmdStatus ma
 				}
 			}
 
-			err := st.RemoveReference(current.Name())
+			err := storage.CheckAndRemoveReference(st, current)
 			setStatus(cmdStatus, firstErr, cmd.Name, err)
 		case packp.Update:
 			if !exists {

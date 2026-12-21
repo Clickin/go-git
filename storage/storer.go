@@ -6,6 +6,7 @@ import (
 	"errors"
 
 	"github.com/go-git/go-git/v6/config"
+	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/storer"
 )
 
@@ -24,6 +25,27 @@ type Storer interface {
 	storer.IndexStorer
 	config.ConfigStorer
 	ModuleStorer
+}
+
+// CheckAndRemoveReference uses [storer.ReferenceRemover] when available.
+// Otherwise the comparison and removal are separate: callers must serialize
+// writers to prevent a concurrent change between them.
+func CheckAndRemoveReference(s storer.ReferenceStorer, old *plumbing.Reference) error {
+	if old == nil {
+		return plumbing.ErrReferenceNotFound
+	}
+	if remover, ok := s.(storer.ReferenceRemover); ok {
+		return remover.CheckAndRemoveReference(old)
+	}
+
+	current, err := s.Reference(old.Name())
+	if err != nil {
+		return err
+	}
+	if *current != *old {
+		return ErrReferenceHasChanged
+	}
+	return s.RemoveReference(old.Name())
 }
 
 // ModuleStorer allows interact with the modules' Storers

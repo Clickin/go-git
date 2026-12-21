@@ -86,10 +86,7 @@ const (
 	// maxRefLeafLen bounds the last component, the one that becomes the file
 	// holding the reference. Git needs room beside it for refLockSuffix, so
 	// the longest reference git can update stops that much short of the
-	// longest one a filesystem can hold. go-git writes the file in place and
-	// would take the longer name, which is the worse outcome of the two: not
-	// a reference that fails to store, but one only go-git can move, that
-	// git reports as unlockable whenever something finally tries.
+	// longest one a filesystem can hold.
 	maxRefLeafLen = maxRefComponentLen - len(refLockSuffix)
 
 	// maxHeadRefSize is how much of HEAD is examined. A longer file is
@@ -1490,35 +1487,6 @@ func (d *DotGit) readReferenceFrom(rd io.Reader, name string) (ref *plumbing.Ref
 	return plumbing.NewReferenceFromStrings(name, line), nil
 }
 
-// checkReferenceAndTruncate reads the reference from the given file, or the `pack-refs` file if
-// the file was empty. Then it checks that the old reference matches the stored reference and
-// truncates the file.
-func (d *DotGit) checkReferenceAndTruncate(f billy.File, old *plumbing.Reference) error {
-	if old == nil {
-		return nil
-	}
-
-	ref, err := d.readReferenceFrom(f, old.Name().String())
-	if errors.Is(err, ErrEmptyRefFile) {
-		// This may happen if the reference is being read from a newly created file.
-		// In that case, try getting the reference from the packed refs file.
-		ref, err = d.packedRef(old.Name())
-	}
-
-	if err != nil {
-		return err
-	}
-
-	if ref.Hash() != old.Hash() {
-		return storage.ErrReferenceHasChanged
-	}
-	_, err = f.Seek(0, io.SeekStart)
-	if err != nil {
-		return err
-	}
-	return f.Truncate(0)
-}
-
 // SetRef stores a reference, optionally checking that old matches the current value.
 // The reference name must pass the write checks described by DotGit, and the
 // target of a symbolic reference must pass the read checks.
@@ -1649,22 +1617,58 @@ func (d *DotGit) packedRef(name plumbing.ReferenceName) (*plumbing.Reference, er
 // RemoveRef removes a reference by name.
 // It permits invalid-format names but rejects unsafe paths as described by DotGit.
 func (d *DotGit) RemoveRef(name plumbing.ReferenceName) error {
+	return d.removeRef(name, nil)
+}
+
+// CheckAndRemoveRef removes the loose and packed copies only if the visible
+// reference still matches old.
+func (d *DotGit) CheckAndRemoveRef(old *plumbing.Reference) error {
+	if old == nil {
+		return plumbing.ErrReferenceNotFound
+	}
+	return d.removeRef(old.Name(), old)
+}
+
+func (d *DotGit) removeRef(name plumbing.ReferenceName, old *plumbing.Reference) (err error) {
 	if err := validReferenceName(name); err != nil {
 		return err
 	}
 
-	path := d.fs.Join(".", name.String())
-	_, err := d.fs.Stat(path)
-	if err == nil {
-		err = d.fs.Remove(path)
-		// Drop down to remove it from the packed refs file, too.
-	}
-
-	if err != nil && !os.IsNotExist(err) {
+	unlock, err := d.lockRef(name.String())
+	if err != nil {
 		return err
 	}
+	defer unlock(&err)
 
-	return d.rewritePackedRefsWithoutRef(name)
+	if old != nil {
+		ref, err := d.Ref(name)
+		if err != nil {
+			return err
+		}
+		if *ref != *old {
+			return storage.ErrReferenceHasChanged
+		}
+	}
+
+	// Keep packed-refs.lock until the loose file is gone so pack-refs
+	// cannot copy the loose tip back after the packed rename.
+	unlockPacked, err := d.lockRef(packedRefsPath)
+	if err != nil {
+		return err
+	}
+	defer unlockPacked(&err)
+
+	err = d.withRefFile(packedRefsPath, ".new", func(tmp billy.File) (bool, error) {
+		return d.copyPackedWithout(name, tmp)
+	})
+	if err != nil {
+		return err
+	}
+	err = d.fs.Remove(name.String())
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
 }
 
 func refsRecvFunc(refs *[]*plumbing.Reference, seen map[plumbing.ReferenceName]bool) refsRecv {
@@ -1745,30 +1749,17 @@ func (d *DotGit) openAndLockPackedRefs(doCreate bool) (
 	return f, nil
 }
 
-func (d *DotGit) rewritePackedRefsWithoutRef(name plumbing.ReferenceName) (err error) {
-	pr, err := d.openAndLockPackedRefs(false)
-	if err != nil {
-		return err
+func (d *DotGit) copyPackedWithout(name plumbing.ReferenceName, tmp billy.File) (found bool, err error) {
+	pr, err := d.fs.Open(packedRefsPath)
+	if os.IsNotExist(err) {
+		return false, nil
 	}
-	if pr == nil {
-		return nil
+	if err != nil {
+		return false, err
 	}
 	defer ioutil.CheckClose(pr, &err)
-
-	// Creating the temp file in the same directory as the target file
-	// improves our chances for rename operation to be atomic.
-	tmp, err := d.fs.TempFile("", tmpPackedRefsPrefix)
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer func() {
-		ioutil.CheckClose(tmp, &err)
-		_ = d.fs.Remove(tmpName) // don't check err, we might have renamed it
-	}()
-
 	s := bufio.NewScanner(pr)
-	found, dropping := false, false
+	dropping := false
 	for s.Scan() {
 		line := s.Text()
 		// A peeled line belongs to the reference before it, and goes with it.
@@ -1779,7 +1770,7 @@ func (d *DotGit) rewritePackedRefsWithoutRef(name plumbing.ReferenceName) (err e
 
 		ref, err := d.processLine(line)
 		if err != nil {
-			return err
+			return false, err
 		}
 
 		if ref != nil && ref.Name() == name {
@@ -1788,19 +1779,15 @@ func (d *DotGit) rewritePackedRefsWithoutRef(name plumbing.ReferenceName) (err e
 		}
 
 		if _, err := fmt.Fprintln(tmp, line); err != nil {
-			return err
+			return false, err
 		}
 	}
 
 	if err := s.Err(); err != nil {
-		return err
+		return false, err
 	}
 
-	if !found {
-		return nil
-	}
-
-	return d.rewritePackedRefsWhileLocked(tmp, pr)
+	return found, nil
 }
 
 // process lines from a packed-refs file
@@ -1850,6 +1837,10 @@ func (d *DotGit) walkReferencesTree(refs *[]*plumbing.Reference, relPath []strin
 		}
 
 		ref, err := d.readReferenceFile(".", strings.Join(newRelPath, "/"))
+		// Ignore empty writer locks, not pre-existing refs with invalid names.
+		if errors.Is(err, ErrEmptyRefFile) && strings.HasSuffix(f.Name(), refLockSuffix) {
+			continue
+		}
 		if os.IsNotExist(err) {
 			// a race happened, and our file is gone now
 			continue
@@ -1930,6 +1921,12 @@ func (d *DotGit) CountLooseRefs() (int, error) {
 // When `all` is false, it would only pack refs that have already been
 // packed, plus all tags.
 func (d *DotGit) PackRefs() (err error) {
+	unlock, err := d.lockRef(packedRefsPath)
+	if err != nil {
+		return err
+	}
+	defer unlock(&err)
+
 	// Lock packed-refs, and create it if it doesn't exist yet.
 	f, err := d.openAndLockPackedRefs(true)
 	if err != nil {
