@@ -1,8 +1,11 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -17,6 +20,7 @@ import (
 	internalhttp "github.com/go-git/go-git/v6/internal/server/http"
 	"github.com/go-git/go-git/v6/internal/test/gitenv"
 	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/format/pktline"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/plumbing/transport"
 	"github.com/go-git/go-git/v6/storage/memory"
@@ -251,6 +255,82 @@ func gitOut(t testing.TB, dir string, args ...string) string {
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "git %v in %s: %s", args, dir, out)
 	return strings.TrimSpace(string(out))
+}
+
+func TestBackend_HTTP_AtomicPush(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git CLI not found in PATH; required for e2e")
+	}
+
+	work := t.TempDir()
+	run(t, work, "git", "init")
+	run(t, work, "git", "commit", "--allow-empty", "-m", "first")
+	run(t, work, "git", "commit", "--allow-empty", "-m", "second")
+	first := gitOut(t, work, "rev-parse", "HEAD^")
+	second := gitOut(t, work, "rev-parse", "HEAD")
+	bare := t.TempDir()
+	run(t, bare, "git", "init", "--bare")
+	base, name := setupGoGitBackendServer(t)
+	httpURL := base + "/" + name
+	run(t, work, "git", "config", "http.extraHeader", "Authorization: Basic dTpw")
+
+	for _, remote := range []string{bare, httpURL} {
+		push := gitenv.Command("git", "push", remote, "HEAD^:refs/heads/a", "HEAD^:refs/heads/b", "HEAD:refs/tags/t")
+		push.Dir = work
+		push.Env = append(push.Env, "GIT_TRACE_PACKET=1")
+		trace, err := push.CombinedOutput()
+		require.NoError(t, err, "%s", trace)
+		require.Regexp(t, `refs/heads/a[^\n]*side-band-64k`, string(trace))
+		before := gitOut(t, work, "ls-remote", "--refs", remote)
+		require.Contains(t, before, second+"\trefs/tags/t")
+		for _, ref := range []string{"refs/heads/a", "refs/heads/b"} {
+			require.Contains(t, before, first+"\t"+ref)
+		}
+
+		// The files backend cannot create both a ref and a directory at z.
+		cmd := gitenv.Command("git", "push", "--porcelain", "--atomic", remote,
+			"HEAD:refs/heads/a", "HEAD:refs/heads/z", "HEAD:refs/heads/z/sub")
+		cmd.Dir = work
+		cmd.Env = append(cmd.Env, "LC_ALL=C")
+		out, err := cmd.CombinedOutput()
+		require.Error(t, err)
+		for _, ref := range []string{"a", "z", "z/sub"} {
+			require.Contains(t, string(out), "!\tHEAD:refs/heads/"+ref+"\t[remote rejected] (atomic transaction failed)")
+		}
+		require.Equal(t, before, gitOut(t, work, "ls-remote", "--refs", remote))
+	}
+
+	// Bypass send-pack's advertised IDs to submit the same stale delete to both servers.
+	var body bytes.Buffer
+	zero := strings.Repeat("0", 40)
+	_, err := pktline.Writef(&body, "%s %s refs/heads/a\x00report-status atomic\n", first, zero)
+	require.NoError(t, err)
+	_, err = pktline.Writef(&body, "%s %s refs/heads/b\n", second, zero)
+	require.NoError(t, err)
+	require.NoError(t, pktline.WriteFlush(&body))
+	native := gitenv.Command("git", "receive-pack", "--stateless-rpc", bare)
+	native.Stdin = bytes.NewReader(body.Bytes())
+	want, err := native.Output()
+	require.NoError(t, err)
+	require.Equal(t, 2, bytes.Count(want, []byte("atomic transaction failed\n")))
+
+	req, err := http.NewRequest(http.MethodPost, httpURL+"/git-receive-pack", &body)
+	require.NoError(t, err)
+	req.SetBasicAuth("u", "p")
+	req.Header.Set("Content-Type", "application/x-git-receive-pack-request")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	got, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, string(want), string(got))
+	for _, remote := range []string{bare, httpURL} {
+		refs := gitOut(t, work, "ls-remote", "--refs", remote)
+		for _, ref := range []string{"refs/heads/a", "refs/heads/b"} {
+			require.Contains(t, refs, first+"\t"+ref)
+		}
+	}
 }
 
 // TestBackend_HTTP_E2E_ShallowClone verifies that a real git CLI "clone --depth 1"
