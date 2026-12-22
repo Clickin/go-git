@@ -361,8 +361,41 @@ func (idx *MemoryIndex) buildPackOrder() ([]PackPosition, error) {
 			rows = append(rows, PackPosition{off, uint32(b), uint32(slot)})
 		}
 	}
-	slices.SortFunc(rows, func(a, b PackPosition) int { return cmp.Compare(a.Offset, b.Offset) })
-	return rows, nil
+	return sortByOffset(rows), nil
+}
+
+// sortByOffset orders rows by pack offset. Reading one delta needs the order
+// of the whole pack, so large packs use a radix sort, as canonical Git does.
+func sortByOffset(rows []PackPosition) []PackPosition {
+	const bits = 16
+	if len(rows) < 1<<(bits-4) {
+		slices.SortFunc(rows, func(a, b PackPosition) int { return cmp.Compare(a.Offset, b.Offset) })
+		return rows
+	}
+	var highest uint64
+	for _, r := range rows {
+		highest = max(highest, r.Offset)
+	}
+	tmp := make([]PackPosition, len(rows))
+	next := make([]int, 1<<bits)
+	for shift := 0; highest>>shift != 0; shift += bits {
+		clear(next)
+		for _, r := range rows {
+			next[uint16(r.Offset>>shift)]++
+		}
+		at := 0
+		for i, n := range next {
+			next[i] = at
+			at += n
+		}
+		for _, r := range rows {
+			d := uint16(r.Offset >> shift)
+			tmp[next[d]] = r
+			next[d]++
+		}
+		rows, tmp = tmp, rows
+	}
+	return rows
 }
 
 // Entry reads this position from the originating memory index.

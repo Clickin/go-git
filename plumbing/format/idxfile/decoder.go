@@ -1,6 +1,7 @@
 package idxfile
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/hex"
 	"errors"
@@ -71,7 +72,9 @@ func (d *Decoder) Decode(idx *MemoryIndex) error {
 	idxSize := fi.Size()
 
 	d.h.Reset()
-	r := io.TeeReader(d.in, d.h)
+	// The tables are read in up to 256 pieces each; without a buffer every
+	// piece is a system call, which dominates small packs.
+	r := io.TeeReader(bufio.NewReader(d.in), d.h)
 
 	if err := validateHeader(r); err != nil {
 		return err
