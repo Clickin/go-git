@@ -736,9 +736,9 @@ func (s *ObjectStorage) EncodedObjectSize(h plumbing.Hash) (size int64, err erro
 			}
 			// Each Packfile holds a reference to the pack until closed.
 			defer ioutil.CheckClose(p, &err)
-			size, err = p.GetSizeByOffset(offset)
+			obj, err := getPacked(p, idx, h, offset)
 			if err == nil {
-				return size, nil
+				return obj.Size(), nil
 			}
 			if !errors.Is(err, plumbing.ErrObjectNotFound) {
 				return 0, err
@@ -902,6 +902,15 @@ func (s *ObjectStorage) getFromPackfile(h plumbing.Hash, canBeDelta bool) (plumb
 	return s.getFromPackfileAt(pack, idx, h, offset, canBeDelta)
 }
 
+// getPacked reads an object whose hash and offset are both known. A lazy index
+// would need the reverse index to get from the offset back to the hash.
+func getPacked(p *packfile.Packfile, idx idxfile.Index, h plumbing.Hash, offset int64) (plumbing.EncodedObject, error) {
+	if _, lazy := idx.(*idxfile.LazyIndex); lazy {
+		return p.Get(h)
+	}
+	return p.GetByOffset(offset)
+}
+
 // getFromPackfileAt fetches the object at a pre-located pack
 // position, skipping the membership probe. Used by callers that
 // already ran findObjectInPackfile (e.g. EncodedObject's pack-
@@ -916,7 +925,7 @@ func (s *ObjectStorage) getFromPackfileAt(pack plumbing.Hash, idx idxfile.Index,
 	if canBeDelta {
 		return s.decodeDeltaObjectAt(p, offset, h)
 	}
-	return p.GetByOffset(offset)
+	return getPacked(p, idx, h, offset)
 }
 
 // TODO: refactor this logic into packfile package.

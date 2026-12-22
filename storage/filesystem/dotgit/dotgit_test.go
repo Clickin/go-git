@@ -2355,6 +2355,11 @@ func testObjectsWithPrefix(s *SuiteDotGit, _ billy.Filesystem, dir *DotGit) {
 	s.Len(hashes, 1)
 	s.Equal("01d5fa556c33743006de7e76e67a2dfcd994ca04", hashes[0].String())
 
+	// No directory holds objects with this prefix.
+	hashes, err = dir.ObjectsWithPrefix([]byte{0x02, 0xff})
+	s.Require().NoError(err)
+	s.Empty(hashes)
+
 	// Empty prefix should yield all objects.
 	// (subset of testObjects)
 	hashes, err = dir.ObjectsWithPrefix(nil)

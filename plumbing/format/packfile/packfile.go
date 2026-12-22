@@ -304,6 +304,20 @@ func (p *Packfile) getByOffset(offset int64) (plumbing.EncodedObject, error) {
 	return p.objectFromHeader(&oh)
 }
 
+// getBaseByOffset reads a delta base. A lazy index finds the hash of an offset
+// through the reverse index only, which costs more than inflating the base
+// again when the cache cannot be asked for it.
+func (p *Packfile) getBaseByOffset(offset int64) (plumbing.EncodedObject, error) {
+	if _, lazy := p.Index.(*idxfile.LazyIndex); !lazy {
+		return p.getByOffset(offset)
+	}
+	oh, err := p.headerFromOffset(offset)
+	if err != nil {
+		return nil, err
+	}
+	return p.getMemoryObject(&oh)
+}
+
 func (p *Packfile) init() error {
 	p.once.Do(func() {
 		if p.handle == nil && p.resolveHandle != nil {
@@ -536,7 +550,7 @@ func (p *Packfile) getMemoryObject(oh *ObjectHeader) (plumbing.EncodedObject, er
 				parent, err = p.get(oh.Reference)
 			}
 		case plumbing.OFSDeltaObject:
-			parent, err = p.getByOffset(oh.OffsetReference)
+			parent, err = p.getBaseByOffset(oh.OffsetReference)
 		}
 
 		if err != nil {

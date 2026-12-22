@@ -862,8 +862,53 @@ func (d *DotGit) OpenPackRev(hash plumbing.Hash) (idxfile.ReadAtCloser, error) {
 			return r, nil
 		}
 	}
-	return d.generateInMemoryRev(hash)
+	f, err := d.ObjectPackIdx(hash)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		return nil, err
+	}
+	return &generatedRev{generate: func() (idxfile.ReadAtCloser, error) {
+		return d.generateInMemoryRev(hash)
+	}, sha256: hash.Size() == crypto.SHA256.Size()}, nil
 }
+
+// generatedRev puts off generating a reverse index, which decodes and sorts the
+// whole idx, until an entry is read. Lookups by hash only check its header.
+type generatedRev struct {
+	generate func() (idxfile.ReadAtCloser, error)
+	sha256   bool
+	pos      int64
+
+	once sync.Once
+	rev  idxfile.ReadAtCloser
+	err  error
+}
+
+func (r *generatedRev) ReadAt(p []byte, off int64) (int, error) {
+	header := []byte{'R', 'I', 'D', 'X', 0, 0, 0, 1, 0, 0, 0, 1}
+	if r.sha256 {
+		header[len(header)-1] = 2
+	}
+	if off >= 0 && off+int64(len(p)) <= int64(len(header)) {
+		return copy(p, header[off:]), nil
+	}
+	r.once.Do(func() { r.rev, r.err = r.generate() })
+	if r.err != nil {
+		return 0, r.err
+	}
+	return r.rev.ReadAt(p, off)
+}
+
+func (r *generatedRev) Read(p []byte) (int, error) {
+	n, err := r.ReadAt(p, r.pos)
+	r.pos += int64(n)
+	return n, err
+}
+
+// Close has nothing to release: the generated index lives in memory.
+func (r *generatedRev) Close() error { return nil }
 
 // generateInMemoryRev builds the reverse index data in memory from the
 // .idx file. A fresh reverse index is generated on every call.
@@ -1194,17 +1239,15 @@ func (d *DotGit) ObjectsWithPrefix(prefix []byte) ([]plumbing.Hash, error) {
 		return d.objectList[first:lim], nil
 	}
 
-	// This is the slow path.
+	// The first byte names the only directory that can hold matches.
 	var objects []plumbing.Hash
-	var n int
-	err := d.ForEachObjectHash(func(hash plumbing.Hash) error {
-		n++
+	err := d.forEachLooseIn(fmt.Sprintf("%02x", prefix[0]), func(hash plumbing.Hash) error {
 		if bytes.HasPrefix(hash.Bytes(), prefix) {
 			objects = append(objects, hash)
 		}
 		return nil
 	})
-	if err != nil {
+	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
 	return objects, nil
@@ -1267,26 +1310,30 @@ func (d *DotGit) forEachObjectHash(fun func(plumbing.Hash) error) error {
 
 	for _, f := range files {
 		if f.IsDir() && len(f.Name()) == 2 && isHex(f.Name()) {
-			base := f.Name()
-			d, err := d.fs.ReadDir(d.fs.Join(objectsPath, base))
-			if err != nil {
+			if err := d.forEachLooseIn(f.Name(), fun); err != nil {
 				return err
-			}
-
-			for _, o := range d {
-				h := plumbing.NewHash(base + o.Name())
-				if h.IsZero() {
-					// Ignore files with badly-formatted names.
-					continue
-				}
-				err = fun(h)
-				if err != nil {
-					return err
-				}
 			}
 		}
 	}
 
+	return nil
+}
+
+func (d *DotGit) forEachLooseIn(base string, fun func(plumbing.Hash) error) error {
+	files, err := d.fs.ReadDir(d.fs.Join(objectsPath, base))
+	if err != nil {
+		return err
+	}
+	for _, o := range files {
+		h := plumbing.NewHash(base + o.Name())
+		if h.IsZero() {
+			// Ignore files with badly-formatted names.
+			continue
+		}
+		if err := fun(h); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
